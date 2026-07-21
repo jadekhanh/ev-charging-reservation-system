@@ -40,13 +40,57 @@ enum ReservationStatus {
     COMPLETED
 }
 
+enum SessionStatus {
+    ACTIVE
+    COMPLETED
+    ABORTED
+}
+
+enum PaymentStatus {
+    PENDING
+    PAID
+    FAILED
+    REFUNDED
+}
+
+enum BillingType {
+    PER_MINUTE
+    PER_KWH
+    FLAT
+}
+
+enum NotificationType {
+    RESERVATION_CONFIRMED
+    RESERVATION_NO_SHOW
+    SESSION_CHECKED_IN
+    SESSION_CHECKED_OUT
+    PAYMENT_PAID
+    PAYMENT_REFUNDED
+}
+
+enum NotificationChannel {
+    IN_APP
+    EMAIL
+}
+
+enum NotificationStatus {
+    PENDING
+    SENT
+    FAILED
+}
+
 // User model for authentication and authorization
 model User {
-    id              String          @id @default(uuid())
-    email           String          @unique
+    id              String            @id @default(uuid())
+    email           String            @unique
     passwordHash    String
-    role            UserRole        @default(CUSTOMER)
+    role            UserRole          @default(CUSTOMER)
     reservations    Reservation[]
+    chargingSessions ChargingSession[]
+    payments        Payment[]
+    notifications   Notification[]
+    createdAt       DateTime          @default(now())
+    updatedAt       DateTime          @updatedAt
 }
 
 // Station model for charging stations
@@ -58,6 +102,7 @@ model Station {
     state           String
     zipCode         String
     chargers        Charger[]
+    pricingRules    PricingRule[]
     createdAt       DateTime        @default(now())
     updatedAt       DateTime        @updatedAt
 }
@@ -65,28 +110,115 @@ model Station {
 
 // Charger model for charging stations
 model Charger {
-    id              String          @id @default(uuid())
+    id              String            @id @default(uuid())
     stationId       String
-    station         Station         @relation(fields: [stationId], references: [id])
+    station         Station           @relation(fields: [stationId], references: [id])
     connectorType   ConnectorType
     powerLevel      PowerLevel
-    status          ChargerStatus   @default(AVAILABLE)
+    status          ChargerStatus     @default(AVAILABLE)
     reservations    Reservation[]
-    createdAt       DateTime        @default(now())
-    updatedAt       DateTime        @updatedAt
+    chargingSessions ChargingSession[]
+    createdAt       DateTime          @default(now())
+    updatedAt       DateTime          @updatedAt
 }
 
 // Reservation model for customer bookings
 model Reservation {
-    id          String   @id @default(uuid())
-    userId      String
-    stationId   String
-    chargerId   String
-    startTime   DateTime
-    endTime     DateTime
-    createdAt   DateTime @default(now())
-    status      ReservationStatus @default(HOLD)
-    user        User     @relation(fields: [userId], references: [id])
-    charger     Charger  @relation(fields: [chargerId], references: [id])
+    id              String            @id @default(uuid())
+    userId          String
+    stationId       String
+    chargerId       String
+    startTime       DateTime
+    endTime         DateTime
+    createdAt       DateTime          @default(now())
+    updatedAt       DateTime          @updatedAt
+    status          ReservationStatus @default(HOLD)
+    user            User              @relation(fields: [userId], references: [id])
+    charger         Charger           @relation(fields: [chargerId], references: [id])
+    chargingSession ChargingSession?
+    payments        Payment[]
     @@index([chargerId, startTime, endTime])
+    @@index([userId])
+    @@index([status])
+}
+
+model PricingRule {
+    id              String      @id @default(uuid())
+    stationId       String?
+    station         Station?    @relation(fields: [stationId], references: [id])
+    powerLevel      PowerLevel?
+    billingType     BillingType
+    rateCents       Int
+    currency        String      @default("USD")
+    isActive        Boolean     @default(true)
+    createdAt       DateTime    @default(now())
+    updatedAt       DateTime    @updatedAt
+
+    @@index([stationId, powerLevel, isActive])
+}
+
+model ChargingSession {
+    id              String        @id @default(uuid())
+    reservationId   String        @unique
+    reservation     Reservation   @relation(fields: [reservationId], references: [id])
+    userId          String
+    user            User          @relation(fields: [userId], references: [id])
+    chargerId       String
+    charger         Charger       @relation(fields: [chargerId], references: [id])
+    stationId       String
+    startedAt       DateTime      @default(now())
+    endedAt         DateTime?
+    kwhDelivered    Decimal?      @db.Decimal(10, 3)
+    status          SessionStatus @default(ACTIVE)
+    payment         Payment?
+    createdAt       DateTime      @default(now())
+    updatedAt       DateTime      @updatedAt
+
+    @@index([userId])
+    @@index([chargerId])
+    @@index([status])
+}
+
+model Payment {
+    id                    String          @id @default(uuid())
+    sessionId             String          @unique
+    session               ChargingSession @relation(fields: [sessionId], references: [id])
+    userId                String
+    user                  User            @relation(fields: [userId], references: [id])
+    reservationId         String
+    reservation           Reservation     @relation(fields: [reservationId], references: [id])
+    amountCents           Int
+    currency              String          @default("USD")
+    status                PaymentStatus   @default(PENDING)
+    stripePaymentIntentId String?         @unique
+    stripeRefundId        String?
+    paidAt                DateTime?
+    refundedAt            DateTime?
+    createdAt             DateTime        @default(now())
+    updatedAt             DateTime        @updatedAt
+
+    @@index([userId])
+    @@index([reservationId])
+    @@index([status])
+}
+
+model Notification {
+    id        String              @id @default(uuid())
+    userId    String
+    user      User                @relation(fields: [userId], references: [id])
+    type      NotificationType
+    channel   NotificationChannel @default(IN_APP)
+    status    NotificationStatus  @default(PENDING)
+    title     String
+    body      String
+    isRead    Boolean             @default(false)
+    metadata  Json?
+    sentAt    DateTime?
+    readAt    DateTime?
+    createdAt DateTime            @default(now())
+    updatedAt DateTime            @updatedAt
+
+    @@index([userId, isRead])
+    @@index([userId, status])
+    @@index([type])
 }

@@ -1,0 +1,148 @@
+/**
+ * Billing routes creates router for pricing and payments module
+ */
+import { UserRole } from "@prisma/client";
+import { Router } from "express";
+import { asyncHandler } from "../../middleware/asyncHandler";
+import { allowRole, requireAuth } from "../../middleware/auth.middleware";
+import { validateRequest } from "../../middleware/validateRequest.middleware";
+import {
+  createPricingRuleController,
+  deletePricingRuleController,
+  estimateSessionCostController,
+  getMyPaymentsController,
+  getPaymentByIdController,
+  getPaymentsController,
+  getPricingRuleByIdController,
+  getPricingRulesController,
+  refundPaymentController,
+  updatePricingRuleController,
+} from "./billing.controller";
+import {
+  createPricingRuleSchema,
+  estimateSessionCostSchema,
+  updatePricingRuleSchema,
+} from "./billing.schema";
+
+const router = Router();
+
+/**
+ * Get all pricing rules
+ * GET /api/billing/pricing
+ */
+router.get(
+  "/pricing",
+  requireAuth,
+  allowRole(UserRole.ADMIN, UserRole.CUSTOMER),
+  asyncHandler(getPricingRulesController),
+);
+
+/**
+ * Estimate session cost
+ * GET /api/billing/pricing/estimate
+ */
+router.get(
+  "/pricing/estimate",
+  requireAuth,
+  allowRole(UserRole.ADMIN, UserRole.CUSTOMER),
+  validateRequest(estimateSessionCostSchema, "query"),
+  asyncHandler(estimateSessionCostController),
+);
+
+/**
+ * Get a pricing rule by its id
+ * GET /api/billing/pricing/:id
+ * Only accessible to admins
+ */
+router.get(
+  "/pricing/:id",
+  requireAuth,
+  allowRole(UserRole.ADMIN),
+  asyncHandler(getPricingRuleByIdController),
+);
+
+/**
+ * Create a pricing rule
+ * POST /api/billing/pricing
+ * Only accessible to admins
+ */
+router.post(
+  "/pricing",
+  requireAuth,
+  allowRole(UserRole.ADMIN),
+  validateRequest(createPricingRuleSchema),
+  asyncHandler(createPricingRuleController),
+);
+
+/**
+ * Update a pricing rule by its id
+ * PUT /api/billing/pricing/:id
+ * Only accessible to admins
+ */
+router.put(
+  "/pricing/:id",
+  requireAuth,
+  allowRole(UserRole.ADMIN),
+  validateRequest(updatePricingRuleSchema),
+  asyncHandler(updatePricingRuleController),
+);
+
+/**
+ * Delete a pricing rule by its id
+ * DELETE /api/billing/pricing/:id
+ * Only accessible to admins
+ */
+router.delete(
+  "/pricing/:id",
+  requireAuth,
+  allowRole(UserRole.ADMIN),
+  asyncHandler(deletePricingRuleController),
+);
+
+/**
+ * Get all payments
+ * GET /api/billing/payments
+ * Only accessible to admins
+ */
+router.get(
+  "/payments",
+  requireAuth,
+  allowRole(UserRole.ADMIN),
+  asyncHandler(getPaymentsController),
+);
+
+/**
+ * Get current user's payments
+ * GET /api/billing/payments/me
+ */
+router.get(
+  "/payments/me",
+  requireAuth,
+  allowRole(UserRole.ADMIN, UserRole.CUSTOMER),
+  asyncHandler(getMyPaymentsController),
+);
+
+/**
+ * Get a payment by its id
+ * GET /api/billing/payments/:id
+ */
+router.get(
+  "/payments/:id",
+  requireAuth,
+  allowRole(UserRole.ADMIN, UserRole.CUSTOMER),
+  asyncHandler(getPaymentByIdController),
+);
+
+/**
+ * Refund a payment by its id
+ * POST /api/billing/payments/:id/refund
+ * Only accessible to admins
+ */
+router.post(
+  "/payments/:id/refund",
+  requireAuth,
+  allowRole(UserRole.ADMIN),
+  asyncHandler(refundPaymentController),
+);
+
+export default router;

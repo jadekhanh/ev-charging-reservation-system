@@ -1,18 +1,22 @@
 # ev-charging-reservation-system
-Inspired by Tesla Superchargers, this is a scalable backend system for managing EV charging station reservations, real-time charger availability, temporary reservation holds, and concurrent booking workflows. 
 
-The project is built with the following tech stacks: TypeScript, Node.js, Express.js, PostgreSQL, Prisma, Redis, Docker, and RESTful APIs.
+Inspired by Tesla Superchargers, this is a scalable backend system for managing EV charging station reservations, real-time charger availability, charging session lifecycle, payments and billing, temporary reservation holds, and concurrent booking workflows.
+
+Built with TypeScript, Node.js, Express.js, PostgreSQL, Prisma, Redis, Stripe, Docker, and RESTful APIs.
 
 Developed by Phuong Khanh Tran
 
 ## Features
+
 ### Authentication & Authorization
-- JWT authentication with bcrypt password hashing
+
+- Public user registration and login with JWT authentication and bcrypt password hashing
 - Role-based route protection for ADMIN and CUSTOMER users
 - Authenticated `/me` endpoint for session validation
-- Ownership checks preventing users from accessing and modifying other users’ reservations
+- Ownership checks preventing users from accessing and modifying other users' reservations, sessions, and payments
 
 ### Charging Station & Charger Management
+
 - Full CRUD operations for users, stations, chargers, and reservations
 - Support for NACS and CCS charger connector types
 - Charger power level support (LEVEL_2, DC_FAST)
@@ -20,35 +24,73 @@ Developed by Phuong Khanh Tran
 - Station metadata management including location and charger capacity
 
 ### Reservation Workflows
-- Create, confirm, view, cancel, and delete reservations
-- Temporary reservation holds before booking confirmation
+
+- Create, confirm, update, view, cancel, and delete reservations
+- Temporary Redis-backed reservation holds before booking confirmation (not stored in the database until confirmed)
 - Transaction-safe reservation confirmation using Prisma transactions
-- Reservation status tracking (CONFIRMED, CANCELLED)
+- Reservation status tracking in the database (CONFIRMED, CANCELLED, COMPLETED)
 - Customer reservation history support
+- Block cancellation when an active charging session exists or when the reservation is already completed
+
+### Charging Session Lifecycle
+
+- Check in to a confirmed reservation within an allowed time window (15 minutes before to 15 minutes after the reservation start time by default)
+- Check out of an active session to complete the reservation and trigger billing
+- Session status tracking (ACTIVE, COMPLETED, ABORTED)
+- Automatic charger status updates (AVAILABLE, IN_USE)
+- Admin no-show processing for missed reservations
+- Admin abort for force-stopping active sessions without charging the customer
+
+### Payments & Billing
+
+- Admin CRUD for pricing rules with global, station, and power-level scopes
+- Billing types: PER_MINUTE, PER_KWH, and FLAT
+- Automatic payment creation on session check-out
+- Cost estimation endpoint before booking
+- Payment status tracking (PENDING, PAID, FAILED, REFUNDED)
+- Admin refund support
+- Mock payment provider for local development and tests
+- Optional Stripe integration via environment configuration
+
+### Notifications
+
+- In-app and email notifications for reservation, session, and payment events
+- Notification types: reservation confirmed, no-show, check-in, check-out, payment paid, payment refunded
+- Each notification includes user id, type, channel, status, title, body, is read, metadata, sent at, and read at; email delivery also uses recipient email (`to`), subject (same as title), and body
+- Customer endpoints to list and mark notifications as read
+- Admin endpoint to list all notifications
+- Mock notification provider for local development and tests
 
 ### Availability & Scheduling
+
 - Search available stations within requested date/time ranges
 - Search available chargers at a station based on overlapping reservation logic
 - Generate available charger time slots for a specific date
 - Automatic filtering of unavailable chargers with conflicting reservations
 
 ### Redis-based Concurrency Handling
+
 - Temporary Redis-backed reservation holds before booking confirmation
 - Automatic expiration of inactive reservation holds after 5 minutes
 - Reservation holds and confirmation conflict checks to prevent concurrent double booking
 
 ### Validation, Middleware & API Infrastructure
+
 - Zod-based request validation for request body, query params, and route params
 - Centralized error handling middleware
 - Global API rate limiting middleware
 - RESTful API architecture with modular route/controller/service organization
+- Swagger API docs at `/api-docs`
 - Dockerized PostgreSQL and Redis infrastructure
 
 ## Database
-Seed database includes: 1 admin, 5 customers, 5 stations, 3 chargers, and 2 reservations
+
+Seed database includes: 1 admin, 5 customers, 5 stations, multiple chargers per station, 2 confirmed reservations, and 3 pricing rules
 
 ### Stations
+
 Each station has the following fields:
+
 - name
 - address
 - city
@@ -57,29 +99,89 @@ Each station has the following fields:
 - chargers
 
 ### Users
+
 Each user has the following fields:
+
 - email
 - password hash
 - role: ADMIN or CUSTOMER
 
 ### Chargers
+
 Each charger has the following fields:
+
 - station id
 - connector type: NACS or CCS
 - power level: LEVEL_2 or DC_FAST
 - status: AVAILABLE, IN_USE, or OUT_OF_SERVICE
 
 ### Reservations
+
 Each reservation has the following fields:
+
 - user id
 - station id
 - charger id
 - start time
 - end time
-- status: CONFIRMED or CANCELLED
+- status: CONFIRMED, CANCELLED, or COMPLETED (temporary holds before confirmation are stored in Redis, not in the database)
+
+### Charging Sessions
+
+Each charging session has the following fields:
+
+- reservation id
+- user id
+- charger id
+- station id
+- started at
+- ended at
+- kwh delivered
+- status: ACTIVE, COMPLETED, or ABORTED
+
+### Pricing Rules
+
+Each pricing rule has the following fields:
+
+- station id (optional)
+- power level (optional)
+- billing type: PER_MINUTE, PER_KWH, or FLAT
+- rate in cents
+- currency
+- is active
+
+### Payments
+
+Each payment has the following fields:
+
+- session id
+- user id
+- reservation id
+- amount in cents
+- currency
+- status: PENDING, PAID, FAILED, or REFUNDED
+- Stripe payment intent id (optional)
+- Stripe refund id (optional)
+
+### Notifications
+
+Each notification has the following fields:
+
+- user id
+- type: RESERVATION_CONFIRMED, RESERVATION_NO_SHOW, SESSION_CHECKED_IN, SESSION_CHECKED_OUT, PAYMENT_PAID, or PAYMENT_REFUNDED
+- channel: IN_APP or EMAIL
+- status: PENDING, SENT, or FAILED
+- title
+- body (event message and formatted date/time, e.g. reservation confirmed, session started, payment amount and currency)
+- is read
+- metadata (optional JSON: `occurredAt`, plus `reservationId`, `sessionId`, `paymentId`, `amountCents`, and `currency` depending on notification type)
+- sent at (optional)
+- read at (optional)
 
 ## Testing
-The project includes automated API and integration tests using Jest and Supertest. Test coverage includes:
+
+The project includes a total of 55 automated API and integration tests using Jest and Supertest which cover:
+
 - Authentication flows: registration, login, duplicate users, invalid credentials, and protected `/me` route
 - Role-based authorization for admin and customer routes
 - Station CRUD operations and request validation
@@ -88,87 +190,80 @@ The project includes automated API and integration tests using Jest and Supertes
 - Redis-backed reservation hold conflict prevention
 - Concurrency tests for simultaneous booking attempts on the same charger/time slot
 - Availability tests for available chargers, available stations, time-slot generation, overlapping reservations, invalid query parameters, and unauthenticated requests
+- Charging session lifecycle tests: check-in, check-out, no-shows, ownership checks, and active-session cancellation blocking
+- Billing tests: pricing rule creation, cost estimation, payment on check-out, and admin refunds
+- Notification tests: list, mark as read, ownership checks, and event-triggered notifications
 
-### Terminal 1
-To start PostgreSQL and Redis containers:
-```
-docker compose up -d
-```
+## Tech Stack
 
-To stop containers:
-```
-docker compose down
-```
-
-### Terminal 2
-To set up Prisma database:
-```
-npx prisma generate
-npx prisma migrate dev --name init
-npm run db:seed
-```
-
-To run backend tests:
-```
-npm test
-```
-
-To stop backend:
-```
-Ctrl + C
-```
-
-## Tech Stacks
 - Language & Runtime: TypeScript, Node.js
 - Backend Framework: Express.js, RESTful APIs
 - Database: PostgreSQL
-- ORM: Prisma ORM for schema handling, database access, and transaction-safe reservation booking
+- ORM: Prisma ORM for schema handling, database access, and transaction-safe booking
 - Caching & Locking: Redis for temporary reservation holds and concurrency-safe booking locks
+- Payments: Stripe SDK with mock provider fallback
+- Notifications: mock provider for email delivery
 - Authentication & Authorization: JWT authentication, bcrypt password hashing, role-based access control
 - Validation & Middleware: Zod request validation, centralized error handling, not-found handling, global rate limiting
-- Testing: Jest and Supertest for API, integration, authorization, reservation workflow, availability, and concurrency testing
+- API Docs: Swagger UI at `/api-docs`
+- Testing: Jest and Supertest
 - Infrastructure: Docker and Docker Compose for PostgreSQL, Redis, and backend environment setup
 
 ## Run Instructions
-### Create .env file in project root
+
+### Create `.env` file in project root
+
 ```
 PORT=5000
 DATABASE_URL="postgresql://postgres:password@localhost:5432/ev_charging_db"
 REDIS_URL="redis://localhost:6379"
 JWT_SECRET="your_jwt_secret"
 NODE_ENV="development"
+PAYMENT_PROVIDER="mock"
+NO_SHOW_GRACE_MINUTES=15
+CHECK_IN_EARLY_MINUTES=15
+
+# Optional Stripe integration
+# STRIPE_SECRET_KEY="sk_test_..."
 ```
 
+Use `PAYMENT_PROVIDER="stripe"` with a valid `STRIPE_SECRET_KEY` to enable real Stripe charges instead of the mock provider.
+
 ### Install dependencies
+
 ```
 npm install
 ```
 
-### Terminal 1 
-To start PostgreSQL and Redis containers:
+### Terminal 1 — start infrastructure
+
 ```
 docker compose up -d
 ```
 
 To stop containers:
+
 ```
 docker compose down
 ```
 
-### Terminal 2
-To set up Prisma database:
+### Terminal 2 — set up database and run server
+
 ```
 npx prisma generate
-npx prisma migrate dev --name init
+npx prisma migrate dev
 npm run db:seed
-```
-
-To start backend server:
-```
 npm run dev
 ```
 
+To run backend tests:
+
+```
+npm test
+```
+
 To stop backend:
+
 ```
 Ctrl + C
 ```

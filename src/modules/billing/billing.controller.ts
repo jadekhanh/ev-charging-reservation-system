@@ -1,0 +1,219 @@
+/**
+ * Billing controller handles HTTP requests/responses for billing routes
+ */
+import { UserRole } from "@prisma/client";
+import { Request, Response } from "express";
+import { ApiError } from "../../utils/ApiError";
+import {
+  createPricingRule,
+  deletePricingRule,
+  estimateSessionCost,
+  getAllPayments,
+  getAllPricingRules,
+  getPaymentById,
+  getPaymentsByUserId,
+  getPricingRuleById,
+  refundPayment,
+  updatePricingRule,
+} from "./billing.service";
+
+/**
+ * Get all pricing rules
+ * GET /api/billing/pricing
+ */
+export async function getPricingRulesController(_req: Request, res: Response) {
+  // get all pricing rules
+  const pricingRules = await getAllPricingRules();
+
+  return res.status(200).json({
+    success: true,
+    data: pricingRules,
+  });
+}
+
+/**
+ * Get a pricing rule by its id
+ * GET /api/billing/pricing/:id
+ */
+export async function getPricingRuleByIdController(
+  req: Request,
+  res: Response,
+) {
+  // check if pricing rule id is valid
+  const { id } = req.params;
+  if (typeof id !== "string") {
+    throw new ApiError(400, "Invalid pricing rule id");
+  }
+  // check if pricing rule exists
+  const pricingRule = await getPricingRuleById(id);
+  if (!pricingRule) {
+    throw new ApiError(404, "Pricing rule not found");
+  }
+
+  return res.status(200).json({
+    success: true,
+    data: pricingRule,
+  });
+}
+
+/**
+ * Create a pricing rule
+ * POST /api/billing/pricing
+ */
+export async function createPricingRuleController(req: Request, res: Response) {
+  // create a pricing rule
+  const pricingRule = await createPricingRule(req.body);
+
+  return res.status(201).json({
+    success: true,
+    data: pricingRule,
+  });
+}
+
+/**
+ * Update a pricing rule by its id
+ * PUT /api/billing/pricing/:id
+ */
+export async function updatePricingRuleController(req: Request, res: Response) {
+  // check if pricing rule id is valid
+  const { id } = req.params;
+  if (typeof id !== "string") {
+    throw new ApiError(400, "Invalid pricing rule id");
+  }
+
+  // update a pricing rule
+  const pricingRule = await updatePricingRule(id, req.body);
+
+  return res.status(200).json({
+    success: true,
+    data: pricingRule,
+  });
+}
+
+/**
+ * Delete a pricing rule by its id
+ * DELETE /api/billing/pricing/:id
+ */
+export async function deletePricingRuleController(req: Request, res: Response) {
+  // check if pricing rule id is valid
+  const { id } = req.params;
+  if (typeof id !== "string") {
+    throw new ApiError(400, "Invalid pricing rule id");
+  }
+
+  // delete a pricing rule
+  await deletePricingRule(id);
+
+  return res.status(200).json({
+    success: true,
+    message: "Pricing rule deleted successfully",
+  });
+}
+
+/**
+ * Estimate session cost
+ * GET /api/billing/pricing/estimate
+ */
+export async function estimateSessionCostController(
+  req: Request,
+  res: Response,
+) {
+  // get estimate the cost of a session
+  // query parameters: stationId, chargerId, durationMinutes, kwhDelivered
+  const estimate = await estimateSessionCost({
+    stationId: req.query.stationId as string,
+    chargerId: req.query.chargerId as string,
+    durationMinutes: Number(req.query.durationMinutes),
+    kwhDelivered: req.query.kwhDelivered
+      ? Number(req.query.kwhDelivered)
+      : undefined,
+  });
+
+  return res.status(200).json({
+    success: true,
+    data: estimate,
+  });
+}
+
+/**
+ * Get all payments
+ * GET /api/billing/payments
+ */
+export async function getPaymentsController(_req: Request, res: Response) {
+  // get all payments
+  const payments = await getAllPayments();
+
+  return res.status(200).json({
+    success: true,
+    data: payments,
+  });
+}
+
+/**
+ * Get current user's payments
+ * GET /api/billing/payments/me
+ */
+export async function getMyPaymentsController(req: Request, res: Response) {
+  // get user id from request
+  const userId = req.user?.id;
+
+  // if user is not authenticated, throw an error
+  if (!userId) {
+    throw new ApiError(401, "Authentication required");
+  }
+
+  // get payments by user id
+  const payments = await getPaymentsByUserId(userId);
+
+  return res.status(200).json({
+    success: true,
+    data: payments,
+  });
+}
+
+/**
+ * Get a payment by its id
+ * GET /api/billing/payments/:id
+ */
+export async function getPaymentByIdController(req: Request, res: Response) {
+  // check if payment id is valid
+  const { id } = req.params;
+  if (typeof id !== "string") {
+    throw new ApiError(400, "Invalid payment id");
+  }
+
+  // check if payment exists
+  const payment = await getPaymentById(id);
+  if (!payment) {
+    throw new ApiError(404, "Payment not found");
+  }
+  // if this user is a customer, check if the user is the customer of the payment
+  if (req.user?.role === UserRole.CUSTOMER && payment.userId !== req.user.id) {
+    throw new ApiError(403, "Do not have permission to access this payment");
+  }
+
+  return res.status(200).json({
+    success: true,
+    data: payment,
+  });
+}
+
+/**
+ * Refund a payment by its id
+ * POST /api/billing/payments/:id/refund
+ */
+export async function refundPaymentController(req: Request, res: Response) {
+  // check if payment id is valid
+  const { id } = req.params;
+  if (typeof id !== "string") {
+    throw new ApiError(400, "Invalid payment id");
+  }
+
+  // refund a payment
+  const payment = await refundPayment(id);
+
+  return res.status(200).json({
+    success: true,
+    data: payment,
+  });
+}
