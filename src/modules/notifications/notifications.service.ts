@@ -9,6 +9,7 @@ import {
 } from "@prisma/client";
 import prisma from "../../config/prisma";
 import { ApiError } from "../../utils/ApiError";
+import { formatPaymentAmount } from "../../utils/formatCurrency";
 import { notificationProvider } from "./notification.provider";
 
 /**
@@ -78,6 +79,22 @@ export async function getNotificationsByUserId(userId: string) {
 }
 
 /**
+ * Get in-app notifications for a user's inbox (excludes email delivery records)
+ */
+export async function getInAppNotificationsByUserId(userId: string) {
+  return prisma.notification.findMany({
+    where: {
+      userId,
+      channel: NotificationChannel.IN_APP,
+    },
+    select: notificationSelect,
+    orderBy: {
+      createdAt: "desc",
+    },
+  });
+}
+
+/**
  * Get a notification by its id
  */
 export async function getNotificationById(id: string) {
@@ -117,13 +134,13 @@ export async function markNotificationAsRead(id: string) {
 }
 
 /**
- * Mark all unread notifications as read for a user
+ * Mark all unread in-app notifications as read for a user's inbox
  */
 export async function markAllNotificationsAsRead(userId: string) {
-  // update all user's unread notifications as read
   await prisma.notification.updateMany({
     where: {
       userId,
+      channel: NotificationChannel.IN_APP,
       isRead: false,
     },
     data: {
@@ -132,8 +149,7 @@ export async function markAllNotificationsAsRead(userId: string) {
     },
   });
 
-  // return all user's notifications
-  return getNotificationsByUserId(userId);
+  return getInAppNotificationsByUserId(userId);
 }
 
 /**
@@ -314,12 +330,13 @@ export async function notifyPaymentPaid(
   currency: string,
 ) {
   const occurredAt = new Date();
+  const formattedAmount = formatPaymentAmount(amountCents, currency);
 
   return sendNotification({
     userId,
     type: NotificationType.PAYMENT_PAID,
     title: "Payment received",
-    body: `Your payment of ${amountCents} ${currency} was processed successfully on ${formatNotificationDateTime(occurredAt)}.`,
+    body: `Your payment of ${formattedAmount} was processed successfully on ${formatNotificationDateTime(occurredAt)}.`,
     metadata: {
       paymentId,
       amountCents,
@@ -339,12 +356,13 @@ export async function notifyPaymentRefunded(
   currency: string,
 ) {
   const occurredAt = new Date();
+  const formattedAmount = formatPaymentAmount(amountCents, currency);
 
   return sendNotification({
     userId,
     type: NotificationType.PAYMENT_REFUNDED,
     title: "Payment refunded",
-    body: `Your payment of ${amountCents} ${currency} was refunded on ${formatNotificationDateTime(occurredAt)}.`,
+    body: `Your payment of ${formattedAmount} was refunded on ${formatNotificationDateTime(occurredAt)}.`,
     metadata: {
       paymentId,
       amountCents,

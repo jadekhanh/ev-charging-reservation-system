@@ -87,6 +87,8 @@ describe("Billing API", () => {
         city: "Boston",
         state: "MA",
         zipCode: "02108",
+        latitude: 42.3601,
+        longitude: -71.0589,
       },
     });
 
@@ -157,6 +159,8 @@ describe("Billing API", () => {
         city: "Boston",
         state: "MA",
         zipCode: "02108",
+        latitude: 42.3601,
+        longitude: -71.0589,
       },
     });
 
@@ -242,6 +246,8 @@ describe("Billing API", () => {
         city: "Boston",
         state: "MA",
         zipCode: "02108",
+        latitude: 42.3601,
+        longitude: -71.0589,
       },
     });
 

@@ -57,4 +57,8 @@ export const env = {
     process.env.PAYMENT_PROVIDER === "stripe" ? "stripe" : "mock",
   NO_SHOW_GRACE_MINUTES: parsePositiveInt("NO_SHOW_GRACE_MINUTES", 15),
   CHECK_IN_EARLY_MINUTES: parsePositiveInt("CHECK_IN_EARLY_MINUTES", 15),
+  NO_SHOW_PROCESS_INTERVAL_MINUTES: parsePositiveInt(
+    "NO_SHOW_PROCESS_INTERVAL_MINUTES",
+    5,
+  ),
 };

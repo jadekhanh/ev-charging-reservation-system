@@ -5,6 +5,10 @@ import { ReservationStatus, SessionStatus } from "@prisma/client";
 import prisma from "../../config/prisma";
 import redis from "../../config/redis";
 import { ApiError } from "../../utils/ApiError";
+import {
+  createHoldKey,
+  hasOverlappingHold,
+} from "../../utils/reservationHolds";
 import { notifyReservationConfirmed } from "../notifications/notifications.service";
 
 /**
@@ -32,14 +36,6 @@ const reservationSelect = {
 };
 
 /**
- * Create a unique Redis key for a charger time-slot hold
- */
-function createHoldKey(chargerId: string, startTime: Date, endTime: Date) {
-  // hold a reservation for a charger within a time slot
-  return `hold:${chargerId}:${startTime.toISOString()}:${endTime.toISOString()}`;
-}
-
-/**
  * Check if a confirmed reservation already exists for the a charger and time range
  */
 async function hasReservationConflict(
@@ -64,40 +60,6 @@ async function hasReservationConflict(
 
   // return true if such reservation exists
   return Boolean(existingReservation);
-}
-
-/**
- * Check if there's an overlapping Redis reservation hold
- * @param chargerId
- * @param startTime
- * @param endTime
- * @returns
- */
-async function hasOverlappingHold(
-  chargerId: string,
-  startTime: Date,
-  endTime: Date,
-) {
-  const keys = await redis.keys(`hold:${chargerId}:*`);
-
-  for (const key of keys) {
-    const value = await redis.get(key);
-
-    if (!value) continue;
-
-    const hold = JSON.parse(value);
-
-    const holdStart = new Date(hold.startTime);
-    const holdEnd = new Date(hold.endTime);
-
-    const overlaps = holdStart < endTime && holdEnd > startTime;
-
-    if (overlaps) {
-      return true;
-    }
-  }
-
-  return false;
 }
 
 /**
@@ -329,7 +291,6 @@ export async function createReservationHold(data: ReservationInput) {
 
     // return reservation hold info
     return {
-      status: ReservationStatus.HOLD,
       holdKey,
       expiresInSeconds: 300,
       ...data,

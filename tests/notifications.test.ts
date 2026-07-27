@@ -32,6 +32,8 @@ const inputStation = {
   city: "Annoying Town",
   state: "MA",
   zipCode: "12345",
+  latitude: 42.3601,
+  longitude: -71.0589,
 };
 
 /**
@@ -342,19 +344,43 @@ describe("Notifications API", () => {
 
     // expect notifications response status code to be 200 = success
     expect(notificationsResponse.statusCode).toBe(200);
-    // expect in-app and email notifications to be created
-    expect(notificationsResponse.body.data).toHaveLength(2);
-    // expect reservation confirmed notification type
-    expect(
-      notificationsResponse.body.data.every(
-        (item: { type: NotificationType }) =>
-          item.type === NotificationType.RESERVATION_CONFIRMED,
-      ),
-    ).toBe(true);
-    // expect metadata to include reservation id
+
+    // expect one in-app notification (email delivery record is stored separately)
+    expect(notificationsResponse.body.data).toHaveLength(1);
+    expect(notificationsResponse.body.data[0].channel).toBe(
+      NotificationChannel.IN_APP,
+    );
+
+    // expect notification type to be reservation confirmed
+    expect(notificationsResponse.body.data[0].type).toBe(
+      NotificationType.RESERVATION_CONFIRMED,
+    );
+
+    // expect reservation id to be set in metadata
     expect(notificationsResponse.body.data[0].metadata.reservationId).toBe(
       confirmResponse.body.data.id,
     );
+
+    // create an admin and token
+    const admin = await prisma.user.create({
+      data: {
+        email: `admin-${Date.now()}@test.com`,
+        passwordHash: "adminhash1",
+        role: UserRole.ADMIN,
+      },
+    });
+    const adminToken = createTestToken(admin.id, UserRole.ADMIN);
+
+    // create a response to get all notifications
+    const adminResponse = await request(app)
+      .get("/api/notifications")
+      .set("Authorization", `Bearer ${adminToken}`);
+
+    // expect admin response status code to be 200 = success
+    expect(adminResponse.statusCode).toBe(200);
+
+    // expect two notifications to be returned
+    expect(adminResponse.body.data).toHaveLength(2);
   });
 
   it("should create notifications on session check-in and check-out with payment", async () => {
@@ -442,9 +468,18 @@ describe("Notifications API", () => {
       (item: { type: NotificationType }) => item.type,
     );
 
-    // expect check-in, check-out, and payment notifications to exist
+    // expect check-in, check-out, payment notifications to exist
     expect(notificationTypes).toContain(NotificationType.SESSION_CHECKED_IN);
     expect(notificationTypes).toContain(NotificationType.SESSION_CHECKED_OUT);
     expect(notificationTypes).toContain(NotificationType.PAYMENT_PAID);
+    expect(notificationsResponse.body.data).toHaveLength(3);
+
+    // expect all notifications to be in-app
+    expect(
+      notificationsResponse.body.data.every(
+        (item: { channel: NotificationChannel }) =>
+          item.channel === NotificationChannel.IN_APP,
+      ),
+    ).toBe(true);
   });
 });

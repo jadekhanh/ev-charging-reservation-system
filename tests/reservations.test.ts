@@ -37,6 +37,8 @@ const inputStation = {
   city: "Boston",
   state: "MA",
   zipCode: "12345",
+  latitude: 42.3601,
+  longitude: -71.0589,
 };
 
 /**

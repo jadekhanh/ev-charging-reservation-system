@@ -26,7 +26,7 @@ Developed by Phuong Khanh Tran
 ### Reservation Workflows
 
 - Create, confirm, update, view, cancel, and delete reservations
-- Temporary Redis-backed reservation holds before booking confirmation (not stored in the database until confirmed)
+- Temporary Redis-backed reservation holds before booking confirmation (return `holdKey` and `expiresInSeconds`; not stored in the database until confirmed)
 - Transaction-safe reservation confirmation using Prisma transactions
 - Reservation status tracking in the database (CONFIRMED, CANCELLED, COMPLETED)
 - Customer reservation history support
@@ -38,7 +38,8 @@ Developed by Phuong Khanh Tran
 - Check out of an active session to complete the reservation and trigger billing
 - Session status tracking (ACTIVE, COMPLETED, ABORTED)
 - Automatic charger status updates (AVAILABLE, IN_USE)
-- Admin no-show processing for missed reservations
+- Automatic background no-show processing every 5 minutes by default (via `NO_SHOW_PROCESS_INTERVAL_MINUTES`)
+- Admin no-show processing endpoint for manual runs
 - Admin abort for force-stopping active sessions without charging the customer
 
 ### Payments & Billing
@@ -57,16 +58,18 @@ Developed by Phuong Khanh Tran
 - In-app and email notifications for reservation, session, and payment events
 - Notification types: reservation confirmed, no-show, check-in, check-out, payment paid, payment refunded
 - Each notification includes user id, type, channel, status, title, body, is read, metadata, sent at, and read at; email delivery also uses recipient email (`to`), subject (same as title), and body
-- Customer endpoints to list and mark notifications as read
+- Customer inbox endpoints list and mark in-app notifications only (one row per event; email delivery records remain in the database for admin audit)
 - Admin endpoint to list all notifications
 - Mock notification provider for local development and tests
 
 ### Availability & Scheduling
 
 - Search available stations within requested date/time ranges
-- Search available chargers at a station based on overlapping reservation logic
+- Search nearby available stations by latitude, longitude, and radius using the Haversine formula
+- Search available chargers at a station based on overlapping reservation and Redis hold logic
+- Optional filtering by connector type (NACS, CCS) and power level (LEVEL_2, DC_FAST)
 - Generate available charger time slots for a specific date
-- Automatic filtering of unavailable chargers with conflicting reservations
+- Automatic filtering of unavailable chargers with conflicting reservations or active holds
 
 ### Redis-based Concurrency Handling
 
@@ -83,6 +86,38 @@ Developed by Phuong Khanh Tran
 - Swagger API docs at `/api-docs`
 - Dockerized PostgreSQL and Redis infrastructure
 
+## API Overview
+
+All routes except `POST /api/auth/register` and `POST /api/auth/login` require a JWT in the `Authorization: Bearer <token>` header.
+
+| Prefix               | Description                                                 |
+| -------------------- | ----------------------------------------------------------- |
+| `/api/auth`          | Register, login, current user                               |
+| `/api/stations`      | Station CRUD and nested charger/reservation routes          |
+| `/api/chargers`      | Charger CRUD and nested reservation routes                  |
+| `/api/users`         | User CRUD and nested reservation routes                     |
+| `/api/reservations`  | Hold, confirm, view, update, cancel, delete                 |
+| `/api/availability`  | Available stations, nearby search, chargers, and time slots |
+| `/api/sessions`      | Check-in, check-out, no-shows, abort                        |
+| `/api/billing`       | Pricing rules, cost estimates, payments, refunds            |
+| `/api/notifications` | List notifications, mark as read                            |
+
+### Example end-to-end flow
+
+```
+POST /api/auth/login
+GET  /api/availability/nearby?latitude=...&longitude=...&radiusKm=10&startTime=...&endTime=...
+GET  /api/availability/chargers?stationId=...&startTime=...&endTime=...
+POST /api/reservations/hold
+POST /api/reservations/confirm
+POST /api/sessions/check-in
+POST /api/sessions/:id/check-out
+GET  /api/billing/payments/me
+GET  /api/notifications/me
+```
+
+Interactive docs: `/api-docs`
+
 ## Database
 
 Seed database includes: 1 admin, 5 customers, 5 stations, multiple chargers per station, 2 confirmed reservations, and 3 pricing rules
@@ -96,6 +131,8 @@ Each station has the following fields:
 - city
 - state
 - zip code
+- latitude
+- longitude
 - chargers
 
 ### Users
@@ -172,7 +209,7 @@ Each notification has the following fields:
 - channel: IN_APP or EMAIL
 - status: PENDING, SENT, or FAILED
 - title
-- body (event message and formatted date/time, e.g. reservation confirmed, session started, payment amount and currency)
+- body (event message, formatted date/time, and formatted payment amount for billing notifications)
 - is read
 - metadata (optional JSON: `occurredAt`, plus `reservationId`, `sessionId`, `paymentId`, `amountCents`, and `currency` depending on notification type)
 - sent at (optional)
@@ -180,7 +217,7 @@ Each notification has the following fields:
 
 ## Testing
 
-The project includes a total of 55 automated API and integration tests using Jest and Supertest which cover:
+The project includes a total of 59 automated API and integration tests using Jest and Supertest which cover:
 
 - Authentication flows: registration, login, duplicate users, invalid credentials, and protected `/me` route
 - Role-based authorization for admin and customer routes
@@ -189,7 +226,7 @@ The project includes a total of 55 automated API and integration tests using Jes
 - Ownership checks to prevent customers from accessing or canceling other users' reservations
 - Redis-backed reservation hold conflict prevention
 - Concurrency tests for simultaneous booking attempts on the same charger/time slot
-- Availability tests for available chargers, available stations, time-slot generation, overlapping reservations, invalid query parameters, and unauthenticated requests
+- Availability tests for available chargers, available stations, nearby geo search, time-slot generation, overlapping reservations, Redis holds, connector/power-level filters, invalid query parameters, and unauthenticated requests
 - Charging session lifecycle tests: check-in, check-out, no-shows, ownership checks, and active-session cancellation blocking
 - Billing tests: pricing rule creation, cost estimation, payment on check-out, and admin refunds
 - Notification tests: list, mark as read, ownership checks, and event-triggered notifications
@@ -222,6 +259,7 @@ NODE_ENV="development"
 PAYMENT_PROVIDER="mock"
 NO_SHOW_GRACE_MINUTES=15
 CHECK_IN_EARLY_MINUTES=15
+NO_SHOW_PROCESS_INTERVAL_MINUTES=5
 
 # Optional Stripe integration
 # STRIPE_SECRET_KEY="sk_test_..."

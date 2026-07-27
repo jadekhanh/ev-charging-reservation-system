@@ -34,7 +34,6 @@ enum PowerLevel {
 
 // Reservation status for reservations
 enum ReservationStatus {
-    HOLD
     CONFIRMED
     CANCELLED
     COMPLETED
@@ -101,10 +100,14 @@ model Station {
     city            String
     state           String
     zipCode         String
+    latitude        Decimal         @db.Decimal(9, 6)
+    longitude       Decimal         @db.Decimal(9, 6)
     chargers        Charger[]
     pricingRules    PricingRule[]
     createdAt       DateTime        @default(now())
     updatedAt       DateTime        @updatedAt
+
+    @@index([latitude, longitude])
 }
 
 
@@ -132,7 +135,7 @@ model Reservation {
     endTime         DateTime
     createdAt       DateTime          @default(now())
     updatedAt       DateTime          @updatedAt
-    status          ReservationStatus @default(HOLD)
+    status          ReservationStatus @default(CONFIRMED)
     user            User              @relation(fields: [userId], references: [id])
     charger         Charger           @relation(fields: [chargerId], references: [id])
     chargingSession ChargingSession?

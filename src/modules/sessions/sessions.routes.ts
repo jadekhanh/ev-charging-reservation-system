@@ -93,7 +93,7 @@ router.post(
  * Abort an active charging session
  * POST /api/sessions/:id/abort
  * Only accessible to admins
- * Admin aborts a session and refunds the user
+ * Admin aborts a session without creating a payment
  */
 router.post(
   "/:id/abort",

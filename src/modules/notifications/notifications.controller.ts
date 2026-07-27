@@ -1,13 +1,13 @@
 /**
  * Notifications controller handles HTTP requests/responses for notification routes
  */
-import { UserRole } from "@prisma/client";
+import { NotificationChannel, UserRole } from "@prisma/client";
 import { Request, Response } from "express";
 import { ApiError } from "../../utils/ApiError";
 import {
   getAllNotifications,
+  getInAppNotificationsByUserId,
   getNotificationById,
-  getNotificationsByUserId,
   markAllNotificationsAsRead,
   markNotificationAsRead,
 } from "./notifications.service";
@@ -40,8 +40,8 @@ export async function getMyNotificationsController(
     throw new ApiError(401, "Authentication required");
   }
 
-  // get notifications by user id
-  const notifications = await getNotificationsByUserId(userId);
+  // get current user's in-app notifications
+  const notifications = await getInAppNotificationsByUserId(userId);
 
   return res.status(200).json({
     success: true,
@@ -69,15 +69,17 @@ export async function getNotificationByIdController(
     throw new ApiError(404, "Notification not found");
   }
 
-  // if the user is a customer, check if the notification belongs to the user
-  if (
-    req.user?.role === UserRole.CUSTOMER &&
-    notification.userId !== req.user.id
-  ) {
-    throw new ApiError(
-      403,
-      "Do not have permission to access this notification",
-    );
+  // check if user has permission to access notification
+  if (req.user?.role === UserRole.CUSTOMER) {
+    if (notification.userId !== req.user.id) {
+      throw new ApiError(
+        403,
+        "Do not have permission to access this notification",
+      );
+    }
+    if (notification.channel !== NotificationChannel.IN_APP) {
+      throw new ApiError(404, "Notification not found");
+    }
   }
 
   return res.status(200).json({
@@ -106,18 +108,20 @@ export async function markNotificationAsReadController(
     throw new ApiError(404, "Notification not found");
   }
 
-  // if the user is a customer, check if the notification belongs to the user
-  if (
-    req.user?.role === UserRole.CUSTOMER &&
-    notification.userId !== req.user.id
-  ) {
-    throw new ApiError(
-      403,
-      "Do not have permission to access this notification",
-    );
+  // check if user has permission to mark notification as read
+  if (req.user?.role === UserRole.CUSTOMER) {
+    // check if notification belongs to user
+    if (notification.userId !== req.user.id) {
+      throw new ApiError(
+        403,
+        "Do not have permission to access this notification",
+      );
+    }
+    if (notification.channel !== NotificationChannel.IN_APP) {
+      throw new ApiError(404, "Notification not found");
+    }
   }
 
-  // update notification as read
   const updatedNotification = await markNotificationAsRead(id);
 
   return res.status(200).json({

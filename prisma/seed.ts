@@ -9,6 +9,7 @@ import prisma from "../src/config/prisma";
 
 async function main() {
   // clearing database before starting seeding
+  await prisma.notification.deleteMany();
   await prisma.payment.deleteMany();
   await prisma.chargingSession.deleteMany();
   await prisma.pricingRule.deleteMany();
@@ -27,6 +28,8 @@ async function main() {
       city: "Dedham",
       state: "MA",
       zipCode: "02026",
+      latitude: 42.2418,
+      longitude: -71.1773,
       chargers: {
         create: [
           {
@@ -59,6 +62,8 @@ async function main() {
       city: "Boston",
       state: "MA",
       zipCode: "02215",
+      latitude: 42.3467,
+      longitude: -71.0972,
       chargers: {
         create: [
           {
@@ -91,6 +96,8 @@ async function main() {
       city: "Cambridge",
       state: "MA",
       zipCode: "02141",
+      latitude: 42.3684,
+      longitude: -71.0759,
       chargers: {
         create: [
           {
@@ -123,6 +130,8 @@ async function main() {
       city: "Somerville",
       state: "MA",
       zipCode: "02145",
+      latitude: 42.3908,
+      longitude: -71.0823,
       chargers: {
         create: [
           {
@@ -155,6 +164,8 @@ async function main() {
       city: "Revere",
       state: "MA",
       zipCode: "02151",
+      latitude: 42.4084,
+      longitude: -71.0119,
       chargers: {
         create: [
           {
