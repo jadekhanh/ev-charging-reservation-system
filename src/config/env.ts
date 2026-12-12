@@ -1,6 +1,13 @@
-import dotenv from "dotenv";
+import { loadDevEnv } from "./loadDevEnv";
+import { assertSafeTestTargets } from "./testTargets";
 
-dotenv.config();
+// Test: tests/support/loadTestEnv.ts supplies .env.test. Development: .env.local.
+// Production: injected variables only.
+if (process.env.NODE_ENV === "test") {
+  assertSafeTestTargets(process.env); // throws before any client is created
+} else {
+  loadDevEnv();
+}
 
 /**
  * A function to check for required environments once at start up

@@ -1,6 +1,7 @@
 import request from "supertest";
 import app from "../src/app";
 import prisma from "../src/config/prisma";
+import { resetState } from "./support/resetState";
 
 /**
  * Test suite for Authorization API
@@ -8,14 +9,7 @@ import prisma from "../src/config/prisma";
 describe("Auth API", () => {
   // before each test, delete all notifications, payments, sessions, pricing rules, reservations, chargers, stations, and users
   beforeEach(async () => {
-    await prisma.notification.deleteMany();
-    await prisma.payment.deleteMany();
-    await prisma.chargingSession.deleteMany();
-    await prisma.pricingRule.deleteMany();
-    await prisma.reservation.deleteMany();
-    await prisma.charger.deleteMany();
-    await prisma.station.deleteMany();
-    await prisma.user.deleteMany();
+    await resetState({ redis: false });
   });
 
   it("should register a new user", async () => {

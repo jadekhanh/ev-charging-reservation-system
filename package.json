@@ -2,12 +2,16 @@
   "name": "ev-charging-reservation-system",
   "private": true,
   "scripts": {
-    "dev": "ts-node-dev --respawn --transpile-only src/server.ts",
+    "dev": "NODE_ENV=${NODE_ENV:-development} ts-node-dev --respawn --transpile-only src/server.ts",
     "build": "tsc -p tsconfig.build.json",
     "start": "node dist/server.js",
     "prisma:generate": "prisma generate",
     "db:seed": "prisma db seed",
-    "test": "jest --runInBand"
+    "test": "npm run test:guard && jest --runInBand",
+    "test:guard": "jest --config jest.guard.config.ts",
+    "test:infra:up": "bash scripts/test-infra.sh up",
+    "test:infra:down": "bash scripts/test-infra.sh down",
+    "db:migrate": "node --env-file=.env.local node_modules/prisma/build/index.js migrate dev"
   },
   "prisma": {
     "seed": "tsx prisma/seed.ts"
