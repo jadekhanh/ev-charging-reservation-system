@@ -1,0 +1,18 @@
+# secrets: never enter the build context
+**/.env
+**/.env.*
+
+# host-built or platform-specific artifacts
+**/node_modules
+dist
+
+# version control and OS/editor metadata
+.git
+**/.DS_Store
+.claude
+
+# not needed to build or run the production image
+tests
+jest.config.ts
+coverage
+*.md
