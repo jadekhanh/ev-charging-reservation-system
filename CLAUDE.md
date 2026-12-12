@@ -7,10 +7,12 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ```bash
 docker compose up -d            # start Postgres (5432) + Redis (6379); also builds/starts the app container on host port 5001
 npx prisma generate             # regenerate the Prisma client after any schema.prisma change
-npx prisma migrate dev          # apply migrations locally / create a new one after schema edits
-npm run db:seed                 # tsx prisma/seed.ts. WIPES all tables first
-npm run dev                     # ts-node-dev on src/server.ts (needs .env; copy .env.example)
-npm test                        # jest --runInBand (all suites)
+npm run db:migrate              # prisma migrate dev with .env.local (bare `npx prisma migrate dev` no longer finds DATABASE_URL)
+ALLOW_DEV_SEED=1 npm run db:seed # tsx prisma/seed.ts. WIPES all tables first. Refuses unless NODE_ENV=development, exact local dev DB, and the shell opt-in
+npm run dev                     # ts-node-dev on src/server.ts (needs .env.local; copy .env.example; defaults NODE_ENV=development)
+npm run test:infra:up / :down   # isolated test Postgres (127.0.0.1:55432) + Redis (127.0.0.1:56379), project ev-charging-test
+npm run test:guard              # infra-free guard unit tests (tests/unit, jest.guard.config.ts)
+npm test                        # test:guard, then integration suites (needs the test stack up)
 npx jest tests/reservations.test.ts                 # one file
 npx jest tests/reservations.test.ts -t "overlapping" # one test by name
 npm run build                   # production build: tsc -p tsconfig.build.json, src/ only, emits dist/
@@ -20,9 +22,13 @@ npx tsc                         # type-check only, src/ and tests/ (tsconfig.jso
 
 There is no linter configured.
 
-**Tests are destructive integration tests.** Every suite's `beforeEach` runs `redis.flushDb()` and `prisma.<model>.deleteMany()` on every table, against whatever `DATABASE_URL`/`REDIS_URL` point to. They need live Postgres + Redis, and `tests/setup.ts` connects Redis. Never run them against a shared or remote database. Most test files sign JWTs directly with `env.JWT_SECRET` via a local `createTestToken` helper.
+**Known issue (unresolved):** the parallel guard run (`test:guard`) intermittently prints "A worker process has failed to exit gracefully and has been force exited". The guard tests still passed each time, targeted diagnostics were inconclusive, and no root cause is confirmed. Do not suppress it. The integration suites have been verified to shut down naturally (`--runInBand --detectOpenHandles`, no `forceExit`).
+
+**Tests are destructive integration tests, now isolated.** Config comes only from the committed synthetic `.env.test` (tests refuse to run while `.env` or `prisma/.env` exists, because Prisma auto-loads them). `src/config/testTargets.ts` allowlists exactly one DB (`ev_test@127.0.0.1:55432/ev_charging_test`) and one Redis (`127.0.0.1:56379/0`); `env.ts`, `prisma.ts`, `globalSetup` and `tests/support/resetState.ts` (the only place tests wipe state) all validate it before connecting or deleting. `globalSetup` runs readiness checks and `prisma migrate deploy` against the test DB only. Start the stack with `npm run test:infra:up`. Most test files sign JWTs directly with `env.JWT_SECRET` via a local `createTestToken` helper.
 
 **Build configs:** `tsconfig.json` is the dev/test config (`noEmit: true`, includes `tests/`, `prisma/seed.ts`, `jest.config.ts`) and is used by `ts-jest` and the IDE. `tsconfig.build.json` extends it for production: `rootDir: src`, `outDir: dist`, `src/**/*` only. `tsc` does not delete stale files in `dist/`. The Dockerfile's `npm run build` + `npm run start` match this output. Swagger reads `./src/modules/**/*.routes.ts` at runtime, so `src/` must still ship with `dist/`.
+
+**Env files:** private dev values live in `.env.local`, loaded by `src/config/loadDevEnv.ts` only when `NODE_ENV=development` (the opted-in seed also allows it unset). Existing variables win. Production uses injected variables only; `npm start` never reads a file unless `NODE_ENV=development`.
 
 ## Architecture
 
@@ -48,7 +54,7 @@ Availability queries (`availability.service.ts`) must account for both DB reserv
 Most state changes call a `notify*` helper in `notifications.service.ts`. Each creates an IN_APP row and an EMAIL row, and email goes through a mock provider that just logs. Payments use `payment.provider.ts`: mock by default, Stripe only when `PAYMENT_PROVIDER=stripe` and `STRIPE_SECRET_KEY` are set.
 
 ### Schema changes
-Edit `prisma/schema.prisma`, run `npx prisma migrate dev --name <name>`, and update `prisma/seed.ts` and the `deleteMany` cleanup order in tests if you add models (children before parents).
+Edit `prisma/schema.prisma`, run `npm run db:migrate -- --name <name>`, and, if you add models, update the `deleteMany` order (children before parents) in both `prisma/seed.ts` and `tests/support/resetState.ts`.
 
 ## Authorization: intended vs. implemented
 
@@ -71,8 +77,11 @@ Do not assume a route is ownership-safe; read its controller.
 - Update this file when commands, env vars or architecture change.
 
 ## Safety Rules
-- Run `npm test` and `npm run db:seed` only after confirming `DATABASE_URL` and `REDIS_URL` point to an isolated local dev or test instance. Both wipe data.
-- Never print, log or commit secrets or `.env`. Read `.env.example` for variable names.
+- `npm test` wipes only the allowlisted test stack; `.env.test` overrides any shell `DATABASE_URL`/`REDIS_URL`. Wipe test state only through `resetState()` (`tests/support/resetState.ts`), and never loosen `src/config/testTargets.ts` to reach another target.
+- `npm run db:seed` wipes the local dev database. It requires `ALLOW_DEV_SEED=1`, `NODE_ENV=development` and the exact dev target.
+- Do not run independent integration test processes concurrently: they share one database and Redis. `maxWorkers: 1` only serialises a single Jest process.
+- Limitation: the `prisma migrate deploy` step in `tests/support/globalSetup.ts` has no timeout.
+- Never print, log or commit secrets or `.env.local`. Read `.env.example` for variable names.
 - Never provision cloud resources or incur costs without explicit approval.
 - Never commit, push or merge without explicit approval.
 - Use `PAYMENT_PROVIDER=mock` and synthetic data for deployment exercises.

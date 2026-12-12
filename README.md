@@ -248,7 +248,9 @@ The project includes a total of 59 automated API and integration tests using Jes
 
 ## Run Instructions
 
-### Create `.env` file in project root
+### Create `.env.local` file in project root
+
+Do not name it `.env`: Prisma auto-loads `.env`, which would leak development values into tests (the test suite refuses to run while it exists). `.env.local` is loaded only when `NODE_ENV=development`; production must inject its variables.
 
 ```
 PORT=5000
@@ -289,16 +291,22 @@ docker compose down
 
 ```
 npx prisma generate
-npx prisma migrate dev
-npm run db:seed
+npm run db:migrate
+ALLOW_DEV_SEED=1 npm run db:seed
 npm run dev
 ```
 
-To run backend tests:
+### Run backend tests
+
+Tests are destructive, so they run against their own disposable PostgreSQL (`127.0.0.1:55432`) and Redis (`127.0.0.1:56379`), never the development services above. Settings come from the committed `.env.test` (synthetic values only). Requires Docker, and no `.env` or `prisma/.env` file may exist.
 
 ```
-npm test
+npm run test:infra:up     # start the test containers and wait until healthy
+npm test                  # guard tests, then integration tests (applies migrations to the test database)
+npm run test:infra:down   # remove the test containers and network; test data is discarded
 ```
+
+`npm run test:guard` runs only the guard tests and needs no containers. Do not run two integration test processes at once: they share one database and Redis. The migration step has no timeout, so interrupt it with `Ctrl + C` if it hangs.
 
 To stop backend:
 
