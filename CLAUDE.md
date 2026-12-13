@@ -17,6 +17,7 @@ npx jest tests/reservations.test.ts                 # one file
 npx jest tests/reservations.test.ts -t "overlapping" # one test by name
 npm run build                   # production build: tsc -p tsconfig.build.json, src/ only, emits dist/
 npm start                       # node dist/server.js (run npm run build first)
+npm run bootstrap:admin         # operator-only first ADMIN; build first, see README (never run against a real DB without approval)
 npx tsc                         # type-check only, src/ and tests/ (tsconfig.json has noEmit: true)
 ```
 
@@ -63,7 +64,7 @@ Edit `prisma/schema.prisma`, run `npm run db:migrate -- --name <name>`, and, if 
 **Intended:** ADMIN can access everything. A CUSTOMER may only read or modify their own reservations, sessions, payments and notifications.
 
 **Implemented:** roles are enforced per route with `allowRole`. Ownership checks are ad hoc in controllers and **incomplete**. Known gaps, verified in code:
-- Public registration always creates CUSTOMER (a `role` field is ignored). There is no supported way yet to create the first ADMIN.
+- Public registration always creates CUSTOMER. The supported way to create the first ADMIN is the operator script (`npm run bootstrap:admin`, see README; advisory lock key `724301, 1`); it rejects certificate-verification URL parameters. It is not the only path while the next gap is open.
 - `PUT /api/users/:id` has no ownership or field check: any CUSTOMER can set any user's `role` (including their own to ADMIN), email or `passwordHash` (`users.controller.ts#updateUserController`; `validateRequest` keeps unknown fields).
 - `GET /api/users/:userId/reservations` lets any CUSTOMER read another user's reservations.
 - `requireAuth` trusts the token's role until expiry. Admins self-registered or self-promoted keep their role until reviewed.

@@ -320,6 +320,36 @@ ALLOW_DEV_SEED=1 npm run db:seed
 npm run dev
 ```
 
+### First administrator
+
+Public registration only creates customers. The supported way to create the first ADMIN is an operator script, not an API. It is not the only way an account can become ADMIN until the gaps under "Security status" are fixed. Apply migrations first. It refuses if any ADMIN already exists (including the seeded one) or the email is taken, and it never changes an existing user.
+
+Run `npm run build`, then type the password into a subshell, so it never appears in shell history and is discarded when the subshell ends, whether the script succeeds, fails or is interrupted:
+
+```
+(
+  unset ADMIN_PASSWORD   # never fall back to an inherited value
+  printf 'Admin password: '
+  IFS= read -rs ADMIN_PASSWORD || exit 1
+  echo
+  [ -n "$ADMIN_PASSWORD" ] || exit 1
+  export ADMIN_PASSWORD
+  NODE_ENV=development ALLOW_ADMIN_BOOTSTRAP=1 \
+  CONFIRM_DB_TARGET=localhost:5432/ev_charging_db/public \
+  ADMIN_EMAIL=admin@example.com npm run bootstrap:admin
+)
+```
+
+If interrupting the prompt leaves your terminal not echoing, run `stty echo`.
+
+- The password needs at least 12 characters (Unicode code points) and at most 72 UTF-8 bytes.
+- `CONFIRM_DB_TARGET` is `host:port/database/public` and must match `DATABASE_URL`, which may carry only `schema=public` and `sslmode`.
+- Opt-in, confirmation and credentials are read from the shell only; the only value ever taken from `.env.local` is `DATABASE_URL` (in development). It refuses to run while `.env` or `prisma/.env` exists, or with `DEBUG` set.
+- **Production:** run `npm run bootstrap:admin` as a one-off job with `NODE_ENV=production` and the variables injected by your platform. Remove the job and its injected credentials afterwards, including after a failure.
+- **TLS limitation:** only `sslmode=disable`, `prefer` or `require` is accepted. `verify-ca`, `verify-full`, `sslaccept` and `sslcert` are rejected, so the script cannot be told to verify the server certificate. Do not rely on it across an untrusted network. TLS connections are untested.
+- After a connection failure, check whether the admin was created before retrying.
+- A PostgreSQL advisory lock (key `724301, 1`) stops two bootstrap runs creating two admins. It does not restrain the users API or direct SQL, and the database-name check cannot prove which server answered.
+
 ### Run backend tests
 
 Tests are destructive, so they run against their own disposable PostgreSQL (`127.0.0.1:55432`) and Redis (`127.0.0.1:56379`), never the development services above. Settings come from the committed `.env.test` (synthetic values only). Requires Docker, and no `.env` or `prisma/.env` file may exist.

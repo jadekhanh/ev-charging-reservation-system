@@ -9,6 +9,7 @@
     "db:seed": "prisma db seed",
     "test": "npm run test:guard && jest --runInBand",
     "test:guard": "jest --config jest.guard.config.ts",
+    "bootstrap:admin": "node dist/scripts/bootstrapAdmin.js",
     "test:infra:up": "bash scripts/test-infra.sh up",
     "test:infra:down": "bash scripts/test-infra.sh down",
     "db:migrate": "node --env-file=.env.local node_modules/prisma/build/index.js migrate dev"
