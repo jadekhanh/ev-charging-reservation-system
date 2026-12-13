@@ -20,7 +20,10 @@ import {
   runLockingTransaction,
 } from "../../utils/chargerRowLock";
 import { isActiveSessionViolation } from "../../utils/dbErrors";
-import { createPaymentForSession } from "../billing/billing.service";
+import {
+  chargeObligation,
+  createPaymentObligation,
+} from "../billing/billing.service";
 import {
   notifyReservationNoShow,
   notifyReservationUnavailable,
@@ -231,12 +234,17 @@ export async function checkInSession(reservationId: string, actor: Actor) {
  * Ends an ACTIVE session in one transaction, holding charger, reservation and session in that
  * order. `authorize` sees the actor and owner as they are after any wait.
  */
-async function endActiveSession(
+async function endActiveSession<T = undefined>(
   sessionId: string,
   actor: Actor,
   authorize: (current: { id: string; role: UserRole }, ownerId: string) => void,
   refusal: string,
   end: { session: SessionStatus; reservation: ReservationStatus; kwhDelivered?: number },
+  // further writes that must commit with the session, or not at all
+  alongside?: (
+    tx: Prisma.TransactionClient,
+    ended: Prisma.ChargingSessionGetPayload<{ select: typeof sessionSelect }>,
+  ) => Promise<T>,
 ) {
   // the charger and reservation of a session never change
   const stored = await prisma.chargingSession.findUnique({
@@ -274,12 +282,13 @@ async function endActiveSession(
       where: { id: stored.reservationId },
       data: { status: end.reservation },
     });
-    return tx.chargingSession.update({
+    const ended = await tx.chargingSession.update({
       where: { id: sessionId },
       // stamped after the locks, so it is when the charger really became free
       data: { endedAt: new Date(), kwhDelivered: end.kwhDelivered, status: end.session },
       select: sessionSelect,
     });
+    return { ended, extra: (await alongside?.(tx, ended)) as T };
   });
 }
 
@@ -288,7 +297,7 @@ async function endActiveSession(
  */
 export async function checkOutSession(data: CheckOutSessionInput, actor: Actor) {
   // the booked interval of a COMPLETED reservation stays blocked, even after an early check-out
-  const completedSession = await endActiveSession(
+  const { ended: completedSession, extra: obligation } = await endActiveSession(
     data.sessionId,
     actor,
     (current, ownerId) => {
@@ -302,6 +311,7 @@ export async function checkOutSession(data: CheckOutSessionInput, actor: Actor) 
       reservation: ReservationStatus.COMPLETED,
       kwhDelivered: data.kwhDelivered,
     },
+    createPaymentObligation,
   );
 
   // a failed notification must not stop the charge below
@@ -313,17 +323,10 @@ export async function checkOutSession(data: CheckOutSessionInput, actor: Actor) 
     ),
   );
 
-  // create and charge payment after session is completed
-  const payment = await createPaymentForSession({
-    sessionId: completedSession.id,
-    userId: completedSession.userId,
-    reservationId: completedSession.reservationId,
-    stationId: completedSession.stationId,
-    chargerId: completedSession.chargerId,
-    startedAt: completedSession.startedAt,
-    endedAt: completedSession.endedAt!,
-    kwhDelivered: data.kwhDelivered,
-  });
+  // the debt is already recorded; this only tries to collect it
+  const payment = obligation.created
+    ? await chargeObligation(obligation.payment)
+    : obligation.payment;
 
   return {
     session: completedSession,
@@ -423,11 +426,12 @@ export async function processNoShowReservations(actor?: Actor) {
  * Force stop an active charging session without creating a payment (ADMIN)
  */
 export async function abortActiveSession(sessionId: string, actor: Actor) {
-  return endActiveSession(
+  const { ended } = await endActiveSession(
     sessionId,
     actor,
     assertAdmin,
     "Only active sessions can be aborted",
     { session: SessionStatus.ABORTED, reservation: ReservationStatus.CANCELLED },
   );
+  return ended;
 }

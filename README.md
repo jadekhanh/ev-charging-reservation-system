@@ -25,7 +25,7 @@ Developed by Phuong Khanh Tran
 
 - Request validation now drops body fields a route's schema does not declare. Declared fields such as `role`, `userId` and times still need authorization and service-level checks.
 - Data written through undeclared fields before that change (for example forged sessions, payments or password hashes) is not detected.
-- A payment that fails after check-out is not retried, and lost notifications are not resent.
+- A payment that fails or cannot be priced at check-out is recorded but never retried, concurrent refunds are not guarded, and lost notifications are not resent. Real Stripe charging does not work yet: no payment method is collected.
 - Changing a password does not revoke tokens, and there is no logout or revocation: a stolen token works until it expires (1 day).
 - Accounts that registered or promoted themselves as ADMIN keep that role until reviewed.
 
@@ -117,6 +117,24 @@ A Redis deadline limits how long a request waits, not whether the command runs. 
 - Several instances may process no-shows at once; each reservation is cancelled once. A notification that fails after the change is saved is lost.
 
 **Before migrating existing data** (`20261214000000_add_one_active_session_per_charger`), run the read-only `scripts/preflight-active-sessions.sql` with `psql`. Its first query must return no rows; resolve any by hand. Apply the migration before starting the new version. If it fails (Prisma may report only `current transaction is aborted`), confirm the index does not exist, fix the data, then `npx prisma migrate resolve --rolled-back 20261214000000_add_one_active_session_per_charger`.
+
+### Billing rules
+
+Check-out records what is owed in the same transaction that completes the session, then tries to charge it once.
+
+- The price uses the rules in force at check-out, and is stored with the rate and usage it came from. Later rule changes do not alter it.
+- The most specific rule wins (station and power, station, power, global); among equals, the newest.
+- A session that cannot be priced is stored as `REQUIRES_REVIEW` with a reason (`NO_PRICING_RULE`, `MISSING_ENERGY`, `AMOUNT_OUT_OF_RANGE`) and no amount. Check-out returns 200 and the charger is freed.
+- A zero rate, or zero kWh, costs 0: recorded as `PAID` without contacting the provider, and not refundable.
+- A charge that fails leaves `FAILED`; one with no recorded outcome leaves `PENDING`. **Neither is retried yet.** Check with the payment provider before acting on either.
+
+**Migrating existing data** (`20261215000000` and `20261215000100`):
+
+1. Stop the application. The old version cannot read the new status.
+2. Run the read-only `scripts/preflight-payment-obligations.sql` with `psql`. Its first query must return no rows. The other two list unbilled sessions and unsettled payments for a person to review; no migration or job changes or charges them.
+3. Run `npx prisma migrate deploy`, then start the new version.
+
+If the second migration fails it is one transaction, so nothing from it remains (the enum value from the first stays, which is harmless). Fix the cause, run `npx prisma migrate resolve --rolled-back 20261215000100_add_payment_obligation_snapshot`, then deploy again.
 
 ### Validation, Middleware & API Infrastructure
 

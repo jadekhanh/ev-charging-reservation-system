@@ -50,6 +50,14 @@ enum PaymentStatus {
     PAID
     FAILED
     REFUNDED
+    REQUIRES_REVIEW
+}
+
+// Why a payment has no amount yet
+enum PaymentReviewReason {
+    NO_PRICING_RULE
+    MISSING_ENERGY
+    AMOUNT_OUT_OF_RANGE
 }
 
 enum BillingType {
@@ -190,9 +198,18 @@ model Payment {
     user                  User            @relation(fields: [userId], references: [id])
     reservationId         String
     reservation           Reservation     @relation(fields: [reservationId], references: [id])
-    amountCents           Int
-    currency              String          @default("USD")
+    // null only while status is REQUIRES_REVIEW
+    amountCents           Int?
+    currency              String?         @default("USD")
     status                PaymentStatus   @default(PENDING)
+    // What the amount was priced from. snapshotAt is null on rows written before snapshots.
+    billingType           BillingType?
+    rateCents             Int?
+    pricingRuleId         String?
+    durationMinutes       Int?
+    kwhDelivered          Decimal?        @db.Decimal(10, 3)
+    reviewReason          PaymentReviewReason?
+    snapshotAt            DateTime?
     stripePaymentIntentId String?         @unique
     stripeRefundId        String?
     paidAt                DateTime?

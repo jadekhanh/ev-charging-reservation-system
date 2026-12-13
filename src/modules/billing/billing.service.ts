@@ -1,7 +1,12 @@
 /**
  * Billing service talks to database
  */
-import { BillingType, PaymentStatus, PowerLevel } from "@prisma/client";
+import {
+  BillingType,
+  PaymentStatus,
+  PowerLevel,
+  Prisma,
+} from "@prisma/client";
 import prisma from "../../config/prisma";
 import { afterCommit } from "../../utils/afterCommit";
 import { ApiError } from "../../utils/ApiError";
@@ -13,7 +18,7 @@ import { paymentProvider } from "./payment.provider";
 import {
   calculateAmountCents,
   findMatchingPricingRule,
-  getSessionDurationMinutes,
+  priceSession,
 } from "./pricing.utils";
 
 /**
@@ -42,6 +47,12 @@ const paymentSelect = {
   amountCents: true,
   currency: true,
   status: true,
+  billingType: true,
+  rateCents: true,
+  pricingRuleId: true,
+  durationMinutes: true,
+  kwhDelivered: true,
+  reviewReason: true,
   stripePaymentIntentId: true,
   stripeRefundId: true,
   paidAt: true,
@@ -63,18 +74,22 @@ type PricingRuleInput = {
 };
 
 /**
- * Expected data for createPaymentForSession(data)
+ * A completed session, as check-out stored it
  */
-type CreatePaymentForSessionInput = {
-  sessionId: string;
+type BillableSession = {
+  id: string;
   userId: string;
   reservationId: string;
   stationId: string;
   chargerId: string;
   startedAt: Date;
-  endedAt: Date;
-  kwhDelivered?: number;
+  endedAt: Date | null;
+  kwhDelivered: Prisma.Decimal | null;
 };
+
+export type PaymentObligation = Prisma.PaymentGetPayload<{
+  select: typeof paymentSelect;
+}>;
 
 /**
  * Get all pricing rules in ascending creation order
@@ -175,126 +190,108 @@ export async function getPaymentById(id: string) {
 }
 
 /**
- * Create and charge a payment for a completed charging session
+ * Records what a completed session owes, in the check-out transaction: both commit or neither.
+ * A session that cannot be priced is recorded for review, so check-out never fails for it.
+ * `created` is false for a row that was already there: it must not be charged automatically.
  */
-export async function createPaymentForSession(
-  data: CreatePaymentForSessionInput,
-) {
-  // return existing payment if one was already created for this session
-  const existingPayment = await prisma.payment.findUnique({
-    where: { sessionId: data.sessionId },
+export async function createPaymentObligation(
+  tx: Prisma.TransactionClient,
+  session: BillableSession,
+): Promise<{ payment: PaymentObligation; created: boolean }> {
+  // a row that is already there (written before obligations) is kept as it is
+  const existing = await tx.payment.findUnique({
+    where: { sessionId: session.id },
     select: paymentSelect,
   });
-  if (existingPayment) {
-    return existingPayment;
-  }
+  if (existing) return { payment: existing, created: false };
 
-  // get charger by its id
-  const charger = await prisma.charger.findUnique({
-    where: { id: data.chargerId },
-    select: {
-      powerLevel: true,
-    },
+  const charger = await tx.charger.findUniqueOrThrow({
+    where: { id: session.chargerId },
+    select: { powerLevel: true },
   });
-  if (!charger) {
-    throw new ApiError(404, "Charger not found");
-  }
-
-  // get all active pricing rules
-  const pricingRules = await prisma.pricingRule.findMany({
-    where: {
-      isActive: true,
-    },
+  const price = priceSession({
+    rules: await tx.pricingRule.findMany({ where: { isActive: true } }),
+    stationId: session.stationId,
+    powerLevel: charger.powerLevel,
+    startedAt: session.startedAt,
+    endedAt: session.endedAt!,
+    kwhDelivered: session.kwhDelivered?.toNumber(),
   });
 
-  // find the best matching pricing rule for this session based on station id and power level
-  const pricingRule = findMatchingPricingRule(
-    pricingRules,
-    data.stationId,
-    charger.powerLevel,
-  );
+  // nothing to collect: settled without calling the provider
+  const free = price.amountCents === 0;
+  const now = new Date();
 
-  // calculate the duration of the session in minutes
-  const durationMinutes = getSessionDurationMinutes(
-    data.startedAt,
-    data.endedAt,
-  );
-
-  // calculate the amount of the payment in cents
-  const amountCents = calculateAmountCents({
-    billingType: pricingRule.billingType,
-    rateCents: pricingRule.rateCents,
-    durationMinutes,
-    kwhDelivered: data.kwhDelivered,
-  });
-
-  // get the user by its id
-  const user = await prisma.user.findUnique({
-    where: { id: data.userId },
-    select: {
-      email: true,
-    },
-  });
-  if (!user) {
-    throw new ApiError(404, "User not found");
-  }
-
-  // create pending payment record
-  const payment = await prisma.payment.create({
+  const payment = await tx.payment.create({
     data: {
-      sessionId: data.sessionId,
-      userId: data.userId,
-      reservationId: data.reservationId,
-      amountCents,
-      currency: pricingRule.currency,
-      status: PaymentStatus.PENDING,
+      sessionId: session.id,
+      userId: session.userId,
+      reservationId: session.reservationId,
+      ...price,
+      status: price.reviewReason
+        ? PaymentStatus.REQUIRES_REVIEW
+        : free
+          ? PaymentStatus.PAID
+          : PaymentStatus.PENDING,
+      paidAt: free ? now : null,
+      snapshotAt: now,
     },
     select: paymentSelect,
   });
+  return { payment, created: true };
+}
 
-  // charge payment through configured provider
-  // in .env, we set to "mock" for testing
-  const chargeResult = await paymentProvider.chargePayment({
-    paymentId: payment.id,
-    amountCents,
-    currency: pricingRule.currency,
-    userEmail: user.email,
-  });
+/**
+ * One charge attempt for a new obligation, after check-out has committed. It never throws: if the
+ * outcome is not recorded the payment stays PENDING. Only the check-out that created the
+ * obligation may call this; retrying needs claims and idempotency keys, which do not exist yet.
+ */
+export async function chargeObligation(
+  payment: PaymentObligation,
+): Promise<PaymentObligation> {
+  const { amountCents, currency } = payment;
+  if (payment.status !== PaymentStatus.PENDING || !amountCents || !currency) {
+    return payment;
+  }
 
-  // if the charge was successful, update the payment status to paid
-  if (chargeResult.status === "PAID") {
-    const paidPayment = await prisma.payment.update({
-      where: { id: payment.id },
+  let settled: PaymentObligation;
+  try {
+    const user = await prisma.user.findUniqueOrThrow({
+      where: { id: payment.userId },
+      select: { email: true },
+    });
+
+    // charge payment through configured provider
+    // in .env, we set to "mock" for testing
+    const chargeResult = await paymentProvider.chargePayment({
+      paymentId: payment.id,
+      amountCents,
+      currency,
+      userEmail: user.email,
+    });
+    const paid = chargeResult.status === "PAID";
+
+    settled = await prisma.payment.update({
+      where: { id: payment.id, status: PaymentStatus.PENDING },
       data: {
-        status: PaymentStatus.PAID,
+        status: paid ? PaymentStatus.PAID : PaymentStatus.FAILED,
         stripePaymentIntentId: chargeResult.stripePaymentIntentId,
-        paidAt: new Date(),
+        paidAt: paid ? new Date() : null,
       },
       select: paymentSelect,
     });
-
-    // notify the user that their payment was paid
-    await afterCommit("payment notification", () =>
-      notifyPaymentPaid(
-        paidPayment.userId,
-        paidPayment.id,
-        paidPayment.amountCents,
-        paidPayment.currency,
-      ),
-    );
-
-    return paidPayment;
+  } catch {
+    console.error("A charge attempt did not complete; the payment stays PENDING");
+    return payment;
   }
 
-  // update payment status to failed if charge did not succeed
-  return prisma.payment.update({
-    where: { id: payment.id },
-    data: {
-      status: PaymentStatus.FAILED,
-      stripePaymentIntentId: chargeResult.stripePaymentIntentId,
-    },
-    select: paymentSelect,
-  });
+  if (settled.status === PaymentStatus.PAID) {
+    // notify the user that their payment was paid
+    await afterCommit("payment notification", () =>
+      notifyPaymentPaid(settled.userId, settled.id, amountCents, currency),
+    );
+  }
+  return settled;
 }
 
 /**
@@ -314,11 +311,16 @@ export async function refundPayment(paymentId: string) {
     throw new ApiError(409, "Only paid payments can be refunded");
   }
 
+  const { amountCents, currency } = payment;
+  if (!amountCents || !currency) {
+    throw new ApiError(409, "This payment has nothing to refund");
+  }
+
   // refund the payment through configured provider
   // in .env, we set to "mock" for testing
   const refundResult = await paymentProvider.refundPayment({
     stripePaymentIntentId: payment.stripePaymentIntentId,
-    amountCents: payment.amountCents,
+    amountCents,
   });
 
   // if the refund was not successful, throw an error
@@ -341,8 +343,8 @@ export async function refundPayment(paymentId: string) {
   await notifyPaymentRefunded(
     refundedPayment.userId,
     refundedPayment.id,
-    refundedPayment.amountCents,
-    refundedPayment.currency,
+    amountCents,
+    currency,
   );
 
   return refundedPayment;
