@@ -256,7 +256,7 @@ Do not name it `.env`: Prisma auto-loads `.env`, which would leak development va
 PORT=5000
 DATABASE_URL="postgresql://postgres:password@localhost:5432/ev_charging_db"
 REDIS_URL="redis://localhost:6379"
-JWT_SECRET="your_jwt_secret"
+JWT_SECRET=""  # required: generate your own, see "JWT secret"
 NODE_ENV="development"
 PAYMENT_PROVIDER="mock"
 NO_SHOW_GRACE_MINUTES=15
@@ -269,6 +269,16 @@ NO_SHOW_PROCESS_INTERVAL_MINUTES=5
 
 Use `PAYMENT_PROVIDER="stripe"` with a valid `STRIPE_SECRET_KEY` to enable real Stripe charges instead of the mock provider.
 
+### JWT secret
+
+The current runtime configuration contains no JWT secret and has no default (`.env.test` holds a synthetic, test-only value). Generate a different secret for each environment with `openssl rand -hex 32`.
+
+- **Local Node server:** set `JWT_SECRET` in `.env.local`.
+- **Docker Compose:** `docker-compose.yml` requires `JWT_SECRET` and takes it from the shell or `--env-file .env.local` (the shell wins).
+- **Production:** inject it from your platform's secret manager. Never put it in the repository or the image.
+- **Rotation:** replace the value everywhere it is used, then restart (for Compose, `up -d` recreates the app container). All existing tokens stop working, so users must log in again.
+- **Git history:** earlier commits contain literal JWT secret values. Removing them from current files does not remove them from history, so treat them as public: never reuse them, and rotate any environment that used one.
+
 ### Install dependencies
 
 ```
@@ -278,14 +288,16 @@ npm install
 ### Terminal 1 — start infrastructure
 
 ```
-docker compose up -d
+docker compose --env-file .env.local up -d
 ```
 
 To stop containers:
 
 ```
-docker compose down
+docker compose --env-file .env.local down
 ```
+
+Compose interpolates the whole file before running a command, so `JWT_SECRET` is required even to start only the databases or to tear down.
 
 ### Terminal 2 — set up database and run server
 

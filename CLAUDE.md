@@ -5,7 +5,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ## Commands
 
 ```bash
-docker compose up -d            # start Postgres (5432) + Redis (6379); also builds/starts the app container on host port 5001
+docker compose --env-file .env.local up -d # Postgres (5432) + Redis (6379) + app (host port 5001); JWT_SECRET required, also for DB-only and `down`
 npx prisma generate             # regenerate the Prisma client after any schema.prisma change
 npm run db:migrate              # prisma migrate dev with .env.local (bare `npx prisma migrate dev` no longer finds DATABASE_URL)
 ALLOW_DEV_SEED=1 npm run db:seed # tsx prisma/seed.ts. WIPES all tables first. Refuses unless NODE_ENV=development, exact local dev DB, and the shell opt-in
@@ -29,6 +29,8 @@ There is no linter configured.
 **Build configs:** `tsconfig.json` is the dev/test config (`noEmit: true`, includes `tests/`, `prisma/seed.ts`, `jest.config.ts`) and is used by `ts-jest` and the IDE. `tsconfig.build.json` extends it for production: `rootDir: src`, `outDir: dist`, `src/**/*` only. `tsc` does not delete stale files in `dist/`. The Dockerfile's `npm run build` + `npm run start` match this output. Swagger reads `./src/modules/**/*.routes.ts` at runtime, so `src/` must still ship with `dist/`.
 
 **Env files:** private dev values live in `.env.local`, loaded by `src/config/loadDevEnv.ts` only when `NODE_ENV=development` (the opted-in seed also allows it unset). Existing variables win. Production uses injected variables only; `npm start` never reads a file unless `NODE_ENV=development`.
+
+**JWT secret:** the current runtime configuration holds none; never commit one or add a fallback. `docker-compose.yml` requires `${JWT_SECRET:?...}` from the shell or `--env-file .env.local`; production injects it from a secret manager. Rotating it invalidates all tokens. Literal values remain in Git history, so treat them as compromised. The test stack (`docker-compose.test.yml`, `.env.test`) keeps its synthetic values.
 
 ## Architecture
 
