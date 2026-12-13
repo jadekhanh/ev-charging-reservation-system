@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { newPasswordSchema } from "../../utils/password";
 
 /**
  * Schema for register user
@@ -7,7 +8,7 @@ import { z } from "zod";
  */
 export const registerSchema = z.object({
     email: z.email(),
-    password: z.string().min(8), // must at least have 8 chars
+    password: newPasswordSchema, // min 8 chars, max 72 bytes, no NUL
 });
 
 /**

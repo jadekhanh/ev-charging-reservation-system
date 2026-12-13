@@ -11,8 +11,9 @@ import {
 } from "../../config/bootstrapGuards";
 
 /**
- * Transaction-scoped PostgreSQL advisory lock key reserved for admin bootstrap. It only serialises
- * code that takes this same key in the same database. Do not reuse it for anything else.
+ * Transaction-scoped PostgreSQL advisory lock key for changes to who is an ADMIN: shared by this
+ * bootstrap and the user writes in users.service.ts. It only serialises code that takes this same
+ * key in the same database. Do not reuse it for anything else.
  */
 export const ADMIN_BOOTSTRAP_LOCK = [724301, 1] as const;
 

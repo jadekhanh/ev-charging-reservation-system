@@ -15,6 +15,8 @@ import {
     confirmReservation,
 } from "./reservations.service";
 import { ApiError } from "../../utils/ApiError";
+import { getUserReservations } from "../users/users.service";
+import { actorFrom } from "../users/users.controller";
 import { UserRole } from "@prisma/client";
 
 /**
@@ -75,7 +77,7 @@ export async function getReservationsByUserIdController(req: Request, res: Respo
     if (typeof userId !== "string") {
         throw new ApiError(400, "Invalid user id");
     }
-    const reservations = await getReservationsByUserId(userId);
+    const reservations = await getUserReservations(actorFrom(req), userId);
 
     return res.status(200).json({
         success: true,

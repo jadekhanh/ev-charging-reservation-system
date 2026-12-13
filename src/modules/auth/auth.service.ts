@@ -7,6 +7,7 @@ import jwt from "jsonwebtoken";
 import bcrypt from "bcrypt";
 import { ApiError } from "../../utils/ApiError";
 import { env } from "../../config/env";
+import { hashPassword } from "../../utils/password";
 
 /**
  * Input for registerUser(data)
@@ -112,7 +113,7 @@ export async function registerUser(data: RegisterInput) {
     }
 
     // create a password hash for this user using bcrypt
-    const passwordHash = await bcrypt.hash(data.password, 10);
+    const passwordHash = await hashPassword(data.password);
 
     // create user using information from data
     const user = await prisma.user.create({

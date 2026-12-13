@@ -2,13 +2,37 @@ import { NextFunction, Request, Response } from "express";
 import { Prisma } from "@prisma/client";
 import { ApiError } from "../utils/ApiError";
 
+// routes that receive passwords; unanchored so an absolute-form URL still matches
+const PASSWORD_ROUTES = /\/api\/(auth|users)(\/|\?|$)/i;
+
+/**
+ * Errors can carry request data: body-parser attaches the raw body, and Prisma messages quote the
+ * arguments. For those, log only what identifies the failure.
+ */
+function logError(error: unknown, req: Request) {
+    const details = (typeof error === "object" && error !== null ? error : {}) as Record<string, unknown>;
+    const fromBodyParser = "body" in details || "type" in details;
+
+    if (!fromBodyParser && !PASSWORD_ROUTES.test(req.originalUrl)) {
+        console.error("Error", error);
+        return;
+    }
+
+    console.error("Error", {
+        name: error instanceof Error ? error.name : typeof error,
+        code: details.code ?? details.type,
+        method: req.method,
+        path: req.originalUrl.split("?")[0],
+    });
+}
+
 export function errorHandler(
     error: unknown,
     req: Request,
     res: Response,
     next: NextFunction,
 ) {
-    console.error("Error", error);
+    logError(error, req);
 
     // handles API errors
     if (error instanceof ApiError) {

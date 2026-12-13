@@ -12,6 +12,8 @@ Developed by Phuong Khanh Tran
 
 - Public user registration and login with JWT authentication and bcrypt password hashing. Registration always creates a CUSTOMER; a `role` field is ignored
 - Role-based route protection for ADMIN and CUSTOMER users
+- User management is authorized against the role stored in the database. Customers can change only their own email and password (with `currentPassword`) and see only their own reservations; admins manage users but cannot change their own role; the last admin cannot be deleted or demoted
+- New passwords need at least 8 characters, at most 72 UTF-8 bytes and no NUL
 - Authenticated `/me` endpoint for session validation
 - Ownership checks on individual reservation, session, payment and notification routes. Authorization is **incomplete**: see below
 
@@ -19,13 +21,11 @@ Developed by Phuong Khanh Tran
 
 **Deployment is blocked until these are fixed.**
 
-- Any CUSTOMER can call `PUT /api/users/:id` for **any** user. They can make themselves ADMIN, or change another user's role or email (other users require their ID).
 - Request validation now drops body fields a route's schema does not declare. Declared fields such as `role`, `userId` and times still need authorization and service-level checks.
 - Data written through undeclared fields before that change (for example forged sessions, payments or password hashes) is not detected.
-- Any CUSTOMER can read another user's reservations through `GET /api/users/:userId/reservations`.
 - A reservation's owner can change its user, station, charger and times with `PUT /api/reservations/:id`, with no overlap check.
 - Confirming a reservation does not check who created the hold.
-- A token keeps its role until it expires, even if the user is demoted or deleted.
+- Outside user management, a token keeps its role until it expires, even if the user is demoted or deleted. Changing a password does not revoke tokens.
 - Accounts that registered or promoted themselves as ADMIN keep that role until reviewed.
 
 **Check existing pricing rules:** Partial pricing-rule updates no longer apply creation defaults to omitted fields. Rules already changed by that earlier bug (currency reset to USD, or a disabled rule reactivated) are not repaired: review each rule's `currency` and `isActive`.
@@ -351,7 +351,7 @@ If interrupting the prompt leaves your terminal not echoing, run `stty echo`.
 - **Production:** run `npm run bootstrap:admin` as a one-off job with `NODE_ENV=production` and the variables injected by your platform. Remove the job and its injected credentials afterwards, including after a failure.
 - **TLS limitation:** only `sslmode=disable`, `prefer` or `require` is accepted. `verify-ca`, `verify-full`, `sslaccept` and `sslcert` are rejected, so the script cannot be told to verify the server certificate. Do not rely on it across an untrusted network. TLS connections are untested.
 - After a connection failure, check whether the admin was created before retrying.
-- A PostgreSQL advisory lock (key `724301, 1`) stops two bootstrap runs creating two admins. It does not restrain the users API or direct SQL, and the database-name check cannot prove which server answered.
+- A PostgreSQL advisory lock (key `724301, 1`) stops two bootstrap runs creating two admins. The users API takes the same lock for its writes; direct SQL does not. The database-name check cannot prove which server answered.
 
 ### Run backend tests
 

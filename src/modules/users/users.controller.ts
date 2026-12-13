@@ -1,8 +1,10 @@
 /**
- * Users controller handles HTTP requests/responses for users routes
+ * Users controller handles HTTP requests/responses for users routes.
+ * It passes only the caller's id on: authorization is decided in users.service.ts.
  */
 import {Request, Response} from "express"
 import {
+    Actor,
     getAllUsers,
     getUserById,
     deleteUser,
@@ -11,12 +13,27 @@ import {
 } from "./users.service";
 import { ApiError } from "../../utils/ApiError";
 
+export function actorFrom(req: Request): Actor {
+    if (!req.user?.id) {
+        throw new ApiError(401, "Authentication required");
+    }
+    return { id: req.user.id };
+}
+
+function userIdParam(req: Request): string {
+    const {id} = req.params;
+    if (typeof id !== "string") {
+        throw new ApiError(400, "Invalid user id");
+    }
+    return id;
+}
+
 /**
  * Get all users
  * GET /api/users
  */
 export async function getUsersController(req: Request, res: Response) {
-    const users = await getAllUsers();
+    const users = await getAllUsers(actorFrom(req));
 
     return res.status(200).json({
         success: true,
@@ -29,16 +46,7 @@ export async function getUsersController(req: Request, res: Response) {
  * GET /api/users/:id
  */
 export async function getUserByIdController(req: Request, res: Response) {
-    // check if user id is valid
-    const {id} = req.params;
-    if (typeof id !== "string") {
-        throw new ApiError(400, "Invalid user id");
-    }
-    // check if user exists
-    const user = await getUserById(id);
-    if (!user) {
-        throw new ApiError(404, "User not found");
-    }
+    const user = await getUserById(actorFrom(req), userIdParam(req));
 
     return res.status(200).json({
         success: true,
@@ -51,7 +59,7 @@ export async function getUserByIdController(req: Request, res: Response) {
  * POST /api/users
  */
 export async function createUserController(req: Request, res: Response) {
-    const user = await createUser(req.body);
+    const user = await createUser(actorFrom(req), req.body);
 
     return res.status(201).json({
         success: true,
@@ -64,18 +72,7 @@ export async function createUserController(req: Request, res: Response) {
  * PUT /api/users/:id
  */
 export async function updateUserController(req: Request, res: Response) {
-    // check if user id is valid
-    const {id} = req.params;
-    if (typeof id !== "string") {
-        throw new ApiError(400, "Invalid user id");
-    }
-    // check if user exists
-    const user = await getUserById(id);
-    if (!user) {
-        throw new ApiError(404, "User not found");
-    }
-
-    const updatedUser = await updateUser(id, req.body);
+    const updatedUser = await updateUser(actorFrom(req), userIdParam(req), req.body);
 
     return res.status(200).json({
         success: true,
@@ -88,18 +85,7 @@ export async function updateUserController(req: Request, res: Response) {
  * DELETE /api/users/:id
  */
 export async function deleteUserController(req: Request, res: Response) {
-    // check if user id is valid
-    const {id} = req.params;
-    if (typeof id !== "string") {
-        throw new ApiError(400, "Invalid user id");
-    }
-    // check if user exists
-    const user = await getUserById(id);
-    if (!user) {
-        throw new ApiError(404, "User not found");
-    }
-
-    await deleteUser(id);
+    await deleteUser(actorFrom(req), userIdParam(req));
 
     return res.status(200).json({
         success: true,

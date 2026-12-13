@@ -179,6 +179,7 @@ describe("Mass assignment protection", () => {
       .set("Authorization", auth)
       .send({
         email: newEmail,
+        currentPassword: password,
         passwordHash: await bcrypt.hash("attacker-password", 4),
         createdAt: OLD_DATE,
       });
@@ -204,12 +205,24 @@ describe("Mass assignment protection", () => {
         passwordHash: await bcrypt.hash("attacker-password", 4),
       });
 
-    // 200 only because the route has no ownership check yet; Step 4 must change this to 403
+    expect(response.status).toBe(403);
+    expect(await userRow(victim.user.id)).toEqual(victim.user);
+  });
+
+  it("lets an admin update another user without accepting a passwordHash", async () => {
+    const admin = await createUser(UserRole.ADMIN);
+    const target = await createUser();
+    const newEmail = `new-${crypto.randomUUID()}@test.com`;
+
+    const response = await request(app)
+      .put(`/api/users/${target.user.id}`)
+      .set("Authorization", admin.auth)
+      .send({ email: newEmail, passwordHash: await bcrypt.hash("attacker-password", 4) });
+
     expect(response.status).toBe(200);
-    const stored = await userRow(victim.user.id);
-    expect(stored.passwordHash).toBe(victim.user.passwordHash);
-    expect(stored.email).toBe(victim.user.email);
-    expect(stored.role).toBe(UserRole.CUSTOMER);
+    const stored = await userRow(target.user.id);
+    expect(stored.email).toBe(newEmail);
+    expect(stored.passwordHash).toBe(target.user.passwordHash);
   });
 
   it("creates and updates a station without injected ids, dates or chargers", async () => {
