@@ -14,8 +14,6 @@ import { env } from "../../config/env";
 type RegisterInput = {
     email: string,
     password: string,
-    // role input is optional
-    role?: UserRole,
 }
 
 /**
@@ -121,8 +119,8 @@ export async function registerUser(data: RegisterInput) {
         data: {
             email: data.email,
             passwordHash: passwordHash,
-            // user provided role if exists, else, automatically assign CUSTOMER
-            role: data.role ?? UserRole.CUSTOMER,
+            // public registration never takes a role from the caller
+            role: UserRole.CUSTOMER,
         },
         select: {
             id: true,

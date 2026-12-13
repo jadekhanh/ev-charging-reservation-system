@@ -63,12 +63,17 @@ Edit `prisma/schema.prisma`, run `npm run db:migrate -- --name <name>`, and, if 
 **Intended:** ADMIN can access everything. A CUSTOMER may only read or modify their own reservations, sessions, payments and notifications.
 
 **Implemented:** roles are enforced per route with `allowRole`. Ownership checks are ad hoc in controllers and **incomplete**. Known gaps, verified in code:
-- `POST /api/auth/register` accepts `role`, so anyone can self-register as ADMIN (`auth.schema.ts`, `auth.service.ts#registerUser`).
+- Public registration always creates CUSTOMER (a `role` field is ignored). There is no supported way yet to create the first ADMIN.
+- `PUT /api/users/:id` has no ownership or field check: any CUSTOMER can set any user's `role` (including their own to ADMIN), email or `passwordHash` (`users.controller.ts#updateUserController`; `validateRequest` keeps unknown fields).
+- `GET /api/users/:userId/reservations` lets any CUSTOMER read another user's reservations.
+- `requireAuth` trusts the token's role until expiry. Admins self-registered or self-promoted keep their role until reviewed.
 - `PUT /api/reservations/:id` passes the body straight to `updateReservation`. A customer can change `userId`, `chargerId` and times, and there is no overlap re-check.
 - `confirmReservation` does not verify that the hold belongs to the confirming user.
 - `prisma/seed.ts` stores plain strings, not bcrypt hashes, as `passwordHash`, so seeded users cannot log in.
 
 Do not assume a route is ownership-safe; read its controller.
+
+**Deployment is blocked** until these gaps are resolved (Task 04).
 
 ## Development Workflow
 - Read the relevant routes, controller, service and tests before proposing changes.

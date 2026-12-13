@@ -10,10 +10,22 @@ Developed by Phuong Khanh Tran
 
 ### Authentication & Authorization
 
-- Public user registration and login with JWT authentication and bcrypt password hashing
+- Public user registration and login with JWT authentication and bcrypt password hashing. Registration always creates a CUSTOMER; a `role` field is ignored
 - Role-based route protection for ADMIN and CUSTOMER users
 - Authenticated `/me` endpoint for session validation
-- Ownership checks preventing users from accessing and modifying other users' reservations, sessions, and payments
+- Ownership checks on individual reservation, session, payment and notification routes. Authorization is **incomplete**: see below
+
+### Security status: do not deploy
+
+**Deployment is blocked until these are fixed.**
+
+- Any CUSTOMER can call `PUT /api/users/:id` for **any** user. They can make themselves ADMIN, change another user's role or email, or overwrite a `passwordHash` and take over that account (other users require their ID).
+- Request validation keeps unknown body fields, which is how `passwordHash` reaches that update.
+- Any CUSTOMER can read another user's reservations through `GET /api/users/:userId/reservations`.
+- A reservation's owner can change its user, charger, times and status with `PUT /api/reservations/:id`, with no overlap check.
+- Confirming a reservation does not check who created the hold.
+- A token keeps its role until it expires, even if the user is demoted or deleted.
+- Accounts that registered or promoted themselves as ADMIN keep that role until reviewed.
 
 ### Charging Station & Charger Management
 
