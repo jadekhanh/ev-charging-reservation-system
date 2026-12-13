@@ -21,6 +21,7 @@ import {
 } from "../../utils/actor";
 import { withChargerLock } from "../../utils/chargerLock";
 import { compareAndDelete } from "../../utils/compareAndDelete";
+import { isDeadlock } from "../../utils/dbErrors";
 import {
   createHoldKey,
   hasOverlappingHold,
@@ -357,6 +358,37 @@ function parseStoredHold(raw: string, requested: ReservationInput) {
 }
 
 /**
+ * Runs an insert transaction, and once more if PostgreSQL aborted its insert to break a deadlock
+ * (two overlapping inserts can deadlock on the exclusion constraint). Only an error from the
+ * insert itself is retried: COMMIT was never sent, so nothing was written. An error from anywhere
+ * else, COMMIT included, is never retried.
+ */
+async function retryDeadlockedInsert<T>(
+  work: (
+    tx: Prisma.TransactionClient,
+    insert: <R>(statement: PromiseLike<R>) => Promise<R>,
+  ) => Promise<T>,
+): Promise<T> {
+  for (let attempt = 1; ; attempt++) {
+    let deadlocked = false;
+    try {
+      return await prisma.$transaction((tx) =>
+        work(tx, async (statement) => {
+          try {
+            return await statement;
+          } catch (error) {
+            deadlocked = isDeadlock(error);
+            throw error;
+          }
+        }),
+      );
+    } catch (error) {
+      if (!deadlocked || attempt > 1) throw error;
+    }
+  }
+}
+
+/**
  * Confirm a new reservation from existing Redis reservation hold. Only the user who created the
  * hold may confirm it, ADMIN included. The reservation is built from the stored hold, and a
  * refused attempt writes nothing to Redis or the database.
@@ -386,7 +418,7 @@ export async function confirmReservation(actor: Actor, data: ReservationInput) {
   }
 
   // check if there exists a reservation that overlaps this time slot at this charger
-  const reservation = await prisma.$transaction(async (tx) => {
+  const reservation = await retryDeadlockedInsert(async (tx, insert) => {
     await loadActor(tx, actor);
     // the charger may have moved since the hold was created
     await assertChargerAtStation(tx, hold.chargerId, hold.stationId);
@@ -412,17 +444,19 @@ export async function confirmReservation(actor: Actor, data: ReservationInput) {
     }
 
     // if not, create a new one, from the stored hold only
-    return tx.reservation.create({
-      data: {
-        userId: hold.userId,
-        stationId: hold.stationId,
-        chargerId: hold.chargerId,
-        startTime: hold.startTime,
-        endTime: hold.endTime,
-        status: ReservationStatus.CONFIRMED,
-      },
-      select: reservationSelect,
-    });
+    return insert(
+      tx.reservation.create({
+        data: {
+          userId: hold.userId,
+          stationId: hold.stationId,
+          chargerId: hold.chargerId,
+          startTime: hold.startTime,
+          endTime: hold.endTime,
+          status: ReservationStatus.CONFIRMED,
+        },
+        select: reservationSelect,
+      }),
+    );
   });
 
   // delete the Redis reservation hold, unless it has been replaced meanwhile

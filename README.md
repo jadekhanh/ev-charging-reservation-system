@@ -324,6 +324,32 @@ ALLOW_DEV_SEED=1 npm run db:seed
 npm run dev
 ```
 
+### Reservation overlap constraints
+
+Migration `20261213000000_add_reservation_overlap_constraints` makes PostgreSQL reject a reservation that ends at or before its start, or that overlaps another non-`CANCELLED` reservation on the same charger. Intervals are half-open, so back-to-back bookings are allowed.
+
+**Preflight.** On a database that already holds data, run the read-only check before migrating. Both queries must return no rows. Resolve any row by hand; nothing repairs data automatically. Use `psql` with the connection for the intended database:
+
+```
+psql -h <host> -p <port> -U <user> -d <database> -f scripts/preflight-reservation-constraints.sql
+```
+
+**Permissions.** The migration runs `CREATE EXTENSION btree_gist`. This needs `CREATE` on the database (PostgreSQL 13+), and managed providers may require the extension to be allowed first. A shadow database needs the same.
+
+**Locking.** Adding the constraints blocks access to `Reservation` while the index builds. The migration gives up after 5 seconds if it cannot get the lock.
+
+**If it fails.** Prisma may report only `current transaction is aborted`, which hides the cause; run the preflight or read the PostgreSQL log. The migration is one transaction, so no constraint is left behind, but Prisma records it as failed and refuses later migrations (`P3009`). Confirm that neither constraint exists, fix the cause, run `npx prisma migrate resolve --rolled-back 20261213000000_add_reservation_overlap_constraints` with `DATABASE_URL` set to that database, then migrate again.
+
+**Prisma limits.** `schema.prisma` cannot express these constraints. `prisma db push` does not create them, and they exist only in the migration SQL.
+
+**Checking schema drift.** Only ever point this at disposable databases made for the purpose, never a development, shared or production database, because Prisma resets the shadow database:
+
+```
+npx prisma migrate diff --from-migrations prisma/migrations \
+  --to-schema-datamodel prisma/schema.prisma \
+  --shadow-database-url "<disposable shadow database URL>" --exit-code
+```
+
 ### First administrator
 
 Public registration only creates customers. The supported way to create the first ADMIN is an operator script, not an API. It is not the only way an account can become ADMIN until the gaps under "Security status" are fixed. Apply migrations first. It refuses if any ADMIN already exists (including the seeded one) or the email is taken, and it never changes an existing user.

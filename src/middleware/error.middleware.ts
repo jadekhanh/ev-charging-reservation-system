@@ -1,6 +1,7 @@
 import { NextFunction, Request, Response } from "express";
 import { Prisma } from "@prisma/client";
 import { ApiError } from "../utils/ApiError";
+import { isReservationOverlapViolation } from "../utils/dbErrors";
 
 // routes that receive passwords; unanchored so an absolute-form URL still matches
 const PASSWORD_ROUTES = /\/api\/(auth|users)(\/|\?|$)/i;
@@ -39,6 +40,14 @@ export function errorHandler(
         return res.status(error.statusCode).json({
             success: false,
             message: error.message,
+        });
+    }
+
+    // the database refused a booking that overlaps another one
+    if (isReservationOverlapViolation(error)) {
+        return res.status(409).json({
+            success: false,
+            message: "This charger time slot is already reserved",
         });
     }
 
