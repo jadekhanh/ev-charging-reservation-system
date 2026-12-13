@@ -275,6 +275,29 @@ export async function notifyReservationNoShow(
 }
 
 /**
+ * The reservation was cancelled, but the customer is not at fault. Reuses the no-show type: a new
+ * type would need a migration.
+ */
+export async function notifyReservationUnavailable(
+  userId: string,
+  reservationId: string,
+) {
+  const occurredAt = new Date();
+
+  return sendNotification({
+    userId,
+    type: NotificationType.RESERVATION_NO_SHOW,
+    title: "Reservation cancelled: charger unavailable",
+    body: `Your reservation was cancelled because the charger was not available, on ${formatNotificationDateTime(occurredAt)}. This is not recorded as a no-show.`,
+    metadata: {
+      reservationId,
+      occurredAt: occurredAt.toISOString(),
+      reason: "charger_unavailable",
+    },
+  });
+}
+
+/**
  * Notify a user that they checked in to a charging session
  */
 export async function notifySessionCheckedIn(

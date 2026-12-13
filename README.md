@@ -25,7 +25,7 @@ Developed by Phuong Khanh Tran
 
 - Request validation now drops body fields a route's schema does not declare. Declared fields such as `role`, `userId` and times still need authorization and service-level checks.
 - Data written through undeclared fields before that change (for example forged sessions, payments or password hashes) is not detected.
-- Check-in, check-out, abort and no-show processing act on earlier reads and can race an update or cancellation.
+- A payment that fails after check-out is not retried, and lost notifications are not resent.
 - Changing a password does not revoke tokens, and there is no logout or revocation: a stolen token works until it expires (1 day).
 - Accounts that registered or promoted themselves as ADMIN keep that role until reviewed.
 
@@ -105,6 +105,18 @@ Developed by Phuong Khanh Tran
 A Redis deadline limits how long a request waits, not whether the command runs. A hold write that timed out is followed by one removal of that exact value. If Redis cannot be reached for that removal, a stray hold can block the slot for up to 5 minutes. It can never cause a double booking.
 
 **Deploying this change:** stop every old instance before starting new ones. Older versions lock in Redis, newer ones in PostgreSQL, so they do not exclude each other.
+
+### Session rules
+
+- A charger has at most one active session, enforced by PostgreSQL.
+- Check-in closes 15 minutes (`NO_SHOW_GRACE_MINUTES`) after the start. If another session still held the charger then, the customer gets that long again from when it was freed, never past the booked end.
+- A customer blocked this way is cancelled with a "charger unavailable" notice, not a no-show. The same applies if the charger is out of service when the reservation is processed.
+- **Not supported:** out-of-service periods are not recorded. An outage that ended before processing does not extend the deadline, and the customer receives a no-show notice.
+- Ending a session leaves an `OUT_OF_SERVICE` charger out of service.
+- Only a check-in can mark a charger `IN_USE`. During a session it cannot be marked `AVAILABLE` or moved, and it cannot change station while it has future bookings.
+- Several instances may process no-shows at once; each reservation is cancelled once. A notification that fails after the change is saved is lost.
+
+**Before migrating existing data** (`20261214000000_add_one_active_session_per_charger`), run the read-only `scripts/preflight-active-sessions.sql` with `psql`. Its first query must return no rows; resolve any by hand. Apply the migration before starting the new version. If it fails (Prisma may report only `current transaction is aborted`), confirm the index does not exist, fix the data, then `npx prisma migrate resolve --rolled-back 20261214000000_add_one_active_session_per_charger`.
 
 ### Validation, Middleware & API Infrastructure
 

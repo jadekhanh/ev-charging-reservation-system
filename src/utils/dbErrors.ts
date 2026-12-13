@@ -46,3 +46,19 @@ export function isLockTimeout(error: unknown): boolean {
         error.meta?.code === LOCK_NOT_AVAILABLE
     );
 }
+
+/**
+ * True only for ChargingSession_one_active_per_charger. Prisma reports a unique violation by its
+ * columns (or the index name), and no other unique index on the model is on chargerId.
+ */
+export function isActiveSessionViolation(error: unknown): boolean {
+    if (!(error instanceof Prisma.PrismaClientKnownRequestError) || error.code !== "P2002") {
+        return false;
+    }
+    const { modelName, target } = error.meta ?? {};
+    if (modelName !== undefined && modelName !== "ChargingSession") return false;
+
+    return Array.isArray(target)
+        ? target.length === 1 && target[0] === "chargerId"
+        : target === "ChargingSession_one_active_per_charger";
+}

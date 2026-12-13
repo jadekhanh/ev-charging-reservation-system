@@ -3,18 +3,31 @@
  */
 import {
   ChargerStatus,
+  Prisma,
   ReservationStatus,
   SessionStatus,
+  UserRole,
 } from "@prisma/client";
 import { env } from "../../config/env";
 import prisma from "../../config/prisma";
+import { Actor, assertAdmin, forbidden, loadActor } from "../../utils/actor";
+import { afterCommit } from "../../utils/afterCommit";
 import { ApiError } from "../../utils/ApiError";
+import {
+  lockChargers,
+  lockReservationRow,
+  lockSessionRow,
+  runLockingTransaction,
+} from "../../utils/chargerRowLock";
+import { isActiveSessionViolation } from "../../utils/dbErrors";
 import { createPaymentForSession } from "../billing/billing.service";
 import {
   notifyReservationNoShow,
+  notifyReservationUnavailable,
   notifySessionCheckedIn,
   notifySessionCheckedOut,
 } from "../notifications/notifications.service";
+import { checkInWindow } from "./checkInWindow";
 
 /**
  * Expected session output
@@ -40,19 +53,6 @@ type CheckOutSessionInput = {
   sessionId: string;
   kwhDelivered?: number;
 };
-
-/**
- * Calculate the earliest and latest allowed check-in times for a reservation
- */
-function getCheckInWindow(reservationStartTime: Date) {
-  const earlyCheckInMs = env.CHECK_IN_EARLY_MINUTES * 60 * 1000;
-  const lateCheckInMs = env.NO_SHOW_GRACE_MINUTES * 60 * 1000;
-
-  return {
-    earliestCheckIn: new Date(reservationStartTime.getTime() - earlyCheckInMs),
-    latestCheckIn: new Date(reservationStartTime.getTime() + lateCheckInMs),
-  };
-}
 
 /**
  * Get all charging sessions in descending start time order
@@ -90,175 +90,227 @@ export async function getSessionById(id: string) {
 }
 
 /**
- * Check in to a confirmed reservation and start an active charging session
+ * The check-in window of a reservation, from the sessions recorded on its charger.
  */
-export async function checkInSession(reservationId: string, userId: string) {
-  // get reservation by id
-  const reservation = await prisma.reservation.findUnique({
-    where: { id: reservationId },
-    include: {
-      charger: true,
-      chargingSession: true,
+async function windowFor(
+  tx: Prisma.TransactionClient,
+  reservation: { id: string; chargerId: string; startTime: Date; endTime: Date },
+) {
+  const occupancy = await tx.chargingSession.findMany({
+    where: {
+      chargerId: reservation.chargerId,
+      reservationId: { not: reservation.id },
+      OR: [{ endedAt: null }, { endedAt: { gt: reservation.startTime } }],
     },
+    select: { startedAt: true, endedAt: true },
   });
 
-  // if reservation not found, throw an error
-  if (!reservation) {
+  return checkInWindow({
+    startTime: reservation.startTime,
+    endTime: reservation.endTime,
+    occupancy,
+    earlyMinutes: env.CHECK_IN_EARLY_MINUTES,
+    graceMinutes: env.NO_SHOW_GRACE_MINUTES,
+  });
+}
+
+/** Whether a booking that starts before this one can still check in on the same charger. */
+async function earlierBookingPending(
+  tx: Prisma.TransactionClient,
+  reservation: { id: string; chargerId: string; startTime: Date },
+  now: Date,
+) {
+  const earlier = await tx.reservation.findMany({
+    where: {
+      id: { not: reservation.id },
+      chargerId: reservation.chargerId,
+      status: ReservationStatus.CONFIRMED,
+      startTime: { lt: reservation.startTime },
+      chargingSession: null,
+    },
+    select: { id: true, chargerId: true, startTime: true, endTime: true },
+  });
+
+  for (const other of earlier) {
+    if ((await windowFor(tx, other)).latest >= now) return true;
+  }
+  return false;
+}
+
+const chargerNotAvailable = () =>
+  new ApiError(409, "Charger is not available for check-in");
+
+/**
+ * Check in to a confirmed reservation and start an active charging session (its owner only)
+ */
+export async function checkInSession(reservationId: string, actor: Actor) {
+  // only to learn which charger to lock; everything is read again under the lock
+  const stored = await prisma.reservation.findUnique({
+    where: { id: reservationId },
+    select: { chargerId: true },
+  });
+  if (!stored) {
     throw new ApiError(404, "Reservation not found");
   }
 
-  // check if this user owns the reservation
-  if (reservation.userId !== userId) {
-    throw new ApiError(
-      403,
-      "Do not have permission to check in to this reservation",
-    );
-  }
+  let session;
+  try {
+    session = await runLockingTransaction(async (tx) => {
+      await lockChargers(tx, [stored.chargerId]);
+      await lockReservationRow(tx, reservationId);
+      const current = await loadActor(tx, actor);
 
-  // only confirmed reservations can be checked in
-  if (reservation.status !== ReservationStatus.CONFIRMED) {
-    throw new ApiError(409, "Only confirmed reservations can be checked in");
-  }
+      const reservation = await tx.reservation.findUnique({
+        where: { id: reservationId },
+        include: { charger: true, chargingSession: true },
+      });
+      if (!reservation) {
+        throw new ApiError(404, "Reservation not found");
+      }
+      if (reservation.userId !== current.id) {
+        throw forbidden("Do not have permission to check in to this reservation");
+      }
+      if (reservation.chargerId !== stored.chargerId) {
+        throw new ApiError(409, "Reservation changed during this request; try again");
+      }
+      if (reservation.status !== ReservationStatus.CONFIRMED) {
+        throw new ApiError(409, "Only confirmed reservations can be checked in");
+      }
+      if (reservation.chargingSession !== null) {
+        throw new ApiError(409, "A charging session already exists for this reservation");
+      }
+      if (reservation.charger.status === ChargerStatus.OUT_OF_SERVICE) {
+        throw new ApiError(409, "Charger is out of service");
+      }
 
-  // if a check-in already happens for this reservation
-  if (reservation.chargingSession !== null) {
-    throw new ApiError(
-      409,
-      "A charging session already exists for this reservation",
-    );
-  }
+      const now = new Date();
+      const { earliest, latest } = await windowFor(tx, reservation);
+      if (now < earliest) {
+        throw new ApiError(409, "Check-in is not available yet");
+      }
+      if (now > latest) {
+        throw new ApiError(409, "Check-in window has expired");
+      }
+      if (reservation.charger.status !== ChargerStatus.AVAILABLE) {
+        throw chargerNotAvailable();
+      }
+      // arriving early must not take the charger from someone still entitled to it
+      if (now < reservation.startTime && (await earlierBookingPending(tx, reservation, now))) {
+        throw chargerNotAvailable();
+      }
 
-  // if charger is out of service, throw an error
-  if (reservation.charger.status === ChargerStatus.OUT_OF_SERVICE) {
-    throw new ApiError(409, "Charger is out of service");
-  }
+      await tx.charger.update({
+        where: { id: reservation.chargerId },
+        data: { status: ChargerStatus.IN_USE },
+      });
 
-  // get current time
-  const now = new Date();
-  // get the earliest and latest allowed check-in times
-  const { earliestCheckIn, latestCheckIn } = getCheckInWindow(
-    reservation.startTime,
-  );
-
-  // check if current time is within the allowed check-in window
-  if (now < earliestCheckIn) {
-    throw new ApiError(409, "Check-in is not available yet");
-  }
-
-  // if current time is past the latest allowed check-in time, throw an error
-  if (now > latestCheckIn) {
-    throw new ApiError(409, "Check-in window has expired");
-  }
-
-  // create a charging session
-  const session = await prisma.$transaction(async (transaction) => {
-    // get charger by id
-    const charger = await transaction.charger.findUnique({
-      where: { id: reservation.chargerId },
+      return tx.chargingSession.create({
+        data: {
+          reservationId: reservation.id,
+          userId: reservation.userId,
+          chargerId: reservation.chargerId,
+          stationId: reservation.stationId,
+          status: SessionStatus.ACTIVE,
+        },
+        select: sessionSelect,
+      });
     });
+  } catch (error) {
+    if (isActiveSessionViolation(error)) throw chargerNotAvailable();
+    throw error;
+  }
 
-    // if charger not found, throw an error
-    if (!charger) {
-      throw new ApiError(404, "Charger not found");
-    }
-
-    // re-check availability of charger: if charger is not available, throw an error
-    if (charger.status !== ChargerStatus.AVAILABLE) {
-      throw new ApiError(409, "Charger is not available for check-in");
-    }
-
-    // mark charger as in use
-    await transaction.charger.update({
-      where: { id: reservation.chargerId },
-      data: {
-        status: ChargerStatus.IN_USE,
-      },
-    });
-
-    // create active charging session
-    return transaction.chargingSession.create({
-      data: {
-        reservationId: reservation.id,
-        userId: reservation.userId,
-        chargerId: reservation.chargerId,
-        stationId: reservation.stationId,
-        status: SessionStatus.ACTIVE,
-      },
-      select: sessionSelect,
-    });
-  });
-
-  // notify the user that their charging session started
-  await notifySessionCheckedIn(
-    session.userId,
-    session.id,
-    session.reservationId,
+  await afterCommit("check-in notification", () =>
+    notifySessionCheckedIn(session.userId, session.id, session.reservationId),
   );
 
   return session;
 }
 
 /**
- * Check out of an active charging session and create a payment
+ * Ends an ACTIVE session in one transaction, holding charger, reservation and session in that
+ * order. `authorize` sees the actor and owner as they are after any wait.
  */
-export async function checkOutSession(data: CheckOutSessionInput) {
-  // get session by id
-  const session = await prisma.chargingSession.findUnique({
-    where: { id: data.sessionId },
-    include: {
-      reservation: true,
-      payment: true,
-    },
+async function endActiveSession(
+  sessionId: string,
+  actor: Actor,
+  authorize: (current: { id: string; role: UserRole }, ownerId: string) => void,
+  refusal: string,
+  end: { session: SessionStatus; reservation: ReservationStatus; kwhDelivered?: number },
+) {
+  // the charger and reservation of a session never change
+  const stored = await prisma.chargingSession.findUnique({
+    where: { id: sessionId },
+    select: { chargerId: true, reservationId: true },
   });
-
-  // if session not found, throw an error
-  if (!session) {
+  if (!stored) {
     throw new ApiError(404, "Charging session not found");
   }
 
-  // if session is not active, throw an error
-  if (session.status !== SessionStatus.ACTIVE) {
-    throw new ApiError(409, "Only active sessions can be checked out");
-  }
+  return runLockingTransaction(async (tx) => {
+    await lockChargers(tx, [stored.chargerId]);
+    await lockReservationRow(tx, stored.reservationId);
+    await lockSessionRow(tx, sessionId);
+    const current = await loadActor(tx, actor);
 
-  // get current time
-  const endedAt = new Date();
-
-  // create a completed session
-  const completedSession = await prisma.$transaction(async (transaction) => {
-    // free the charger
-    await transaction.charger.update({
-      where: { id: session.chargerId },
-      data: {
-        status: ChargerStatus.AVAILABLE,
-      },
+    const session = await tx.chargingSession.findUnique({
+      where: { id: sessionId },
+      select: { userId: true, status: true },
     });
+    if (!session) {
+      throw new ApiError(404, "Charging session not found");
+    }
+    authorize(current, session.userId);
+    if (session.status !== SessionStatus.ACTIVE) {
+      throw new ApiError(409, refusal);
+    }
 
-    // mark reservation as completed
-    await transaction.reservation.update({
-      where: { id: session.reservationId },
-      data: {
-        status: ReservationStatus.COMPLETED,
-      },
+    // frees only a charger in use: one taken out of service stays out of service
+    await tx.charger.updateMany({
+      where: { id: stored.chargerId, status: ChargerStatus.IN_USE },
+      data: { status: ChargerStatus.AVAILABLE },
     });
-
-    // update session status to completed
-    return transaction.chargingSession.update({
-      where: { id: session.id },
-      data: {
-        endedAt,
-        kwhDelivered: data.kwhDelivered,
-        status: SessionStatus.COMPLETED,
-      },
+    await tx.reservation.update({
+      where: { id: stored.reservationId },
+      data: { status: end.reservation },
+    });
+    return tx.chargingSession.update({
+      where: { id: sessionId },
+      // stamped after the locks, so it is when the charger really became free
+      data: { endedAt: new Date(), kwhDelivered: end.kwhDelivered, status: end.session },
       select: sessionSelect,
     });
   });
+}
 
-  // notify the user that their charging session ended
-  await notifySessionCheckedOut(
-    completedSession.userId,
-    completedSession.id,
-    completedSession.reservationId,
+/**
+ * Check out of an active charging session and create a payment (its owner or ADMIN)
+ */
+export async function checkOutSession(data: CheckOutSessionInput, actor: Actor) {
+  // the booked interval of a COMPLETED reservation stays blocked, even after an early check-out
+  const completedSession = await endActiveSession(
+    data.sessionId,
+    actor,
+    (current, ownerId) => {
+      if (current.role !== UserRole.ADMIN && current.id !== ownerId) {
+        throw forbidden("Do not have permission to check out this session");
+      }
+    },
+    "Only active sessions can be checked out",
+    {
+      session: SessionStatus.COMPLETED,
+      reservation: ReservationStatus.COMPLETED,
+      kwhDelivered: data.kwhDelivered,
+    },
+  );
+
+  // a failed notification must not stop the charge below
+  await afterCommit("check-out notification", () =>
+    notifySessionCheckedOut(
+      completedSession.userId,
+      completedSession.id,
+      completedSession.reservationId,
+    ),
   );
 
   // create and charge payment after session is completed
@@ -269,7 +321,7 @@ export async function checkOutSession(data: CheckOutSessionInput) {
     stationId: completedSession.stationId,
     chargerId: completedSession.chargerId,
     startedAt: completedSession.startedAt,
-    endedAt,
+    endedAt: completedSession.endedAt!,
     kwhDelivered: data.kwhDelivered,
   });
 
@@ -280,36 +332,35 @@ export async function checkOutSession(data: CheckOutSessionInput) {
 }
 
 /**
- * Cancel confirmed reservations that were never checked in past the grace period
+ * Cancels one overdue reservation, if it still is one once locked. Of several processors only the
+ * one whose transaction commits the change gets a result.
  */
-export async function processNoShowReservations() {
-  // get current time
-  const now = new Date();
-  // get the grace period in milliseconds
-  const graceMs = env.NO_SHOW_GRACE_MINUTES * 60 * 1000;
+function cancelIfOverdue(candidate: { id: string; chargerId: string }, actor?: Actor) {
+  return runLockingTransaction(async (tx) => {
+    await lockChargers(tx, [candidate.chargerId]);
+    await lockReservationRow(tx, candidate.id);
+    if (actor) assertAdmin(await loadActor(tx, actor));
 
-  // find confirmed reservations past grace period with no charging session
-  const noShowReservations = await prisma.reservation.findMany({
-    where: {
-      status: ReservationStatus.CONFIRMED,
-      startTime: {
-        lt: new Date(now.getTime() - graceMs),
-      },
-      chargingSession: null,
-    },
-  });
+    const reservation = await tx.reservation.findUnique({
+      where: { id: candidate.id },
+      include: { charger: true, chargingSession: true },
+    });
+    if (
+      !reservation ||
+      reservation.status !== ReservationStatus.CONFIRMED ||
+      reservation.chargingSession !== null ||
+      // moved while we waited: the next run sees it under its new charger
+      reservation.chargerId !== candidate.chargerId
+    ) {
+      return null;
+    }
 
-  // list of cancelled reservations
-  const cancelledReservations = [];
+    const { latest, blocked } = await windowFor(tx, reservation);
+    if (new Date() <= latest) return null;
 
-  // loop through each no-show reservation
-  for (const reservation of noShowReservations) {
-    // update reservation status to CANCELLED
-    const cancelled = await prisma.reservation.update({
+    const cancelled = await tx.reservation.update({
       where: { id: reservation.id },
-      data: {
-        status: ReservationStatus.CANCELLED,
-      },
+      data: { status: ReservationStatus.CANCELLED },
       select: {
         id: true,
         userId: true,
@@ -320,10 +371,48 @@ export async function processNoShowReservations() {
         status: true,
       },
     });
+    // Out-of-service history is not stored: today's status only withholds the no-show notice
+    const atFault =
+      !blocked && reservation.charger.status !== ChargerStatus.OUT_OF_SERVICE;
+    return { cancelled, atFault };
+  });
+}
 
-    // notify the user that their reservation was cancelled for no-show
-    await notifyReservationNoShow(cancelled.userId, cancelled.id);
+/**
+ * Cancel confirmed reservations whose check-in window has passed. Safe to run concurrently, in one
+ * process or several. `actor` is the ADMIN asking; the scheduler has none.
+ */
+export async function processNoShowReservations(actor?: Actor) {
+  if (actor) assertAdmin(await loadActor(prisma, actor));
 
+  const graceMs = env.NO_SHOW_GRACE_MINUTES * 60 * 1000;
+  const candidates = await prisma.reservation.findMany({
+    where: {
+      status: ReservationStatus.CONFIRMED,
+      startTime: { lt: new Date(Date.now() - graceMs) },
+      chargingSession: null,
+    },
+    select: { id: true, chargerId: true },
+    orderBy: [{ startTime: "asc" }, { id: "asc" }],
+  });
+
+  const cancelledReservations = [];
+
+  for (const candidate of candidates) {
+    let result;
+    try {
+      result = await cancelIfOverdue(candidate, actor);
+    } catch (error) {
+      // the caller lost the right to ask; anything else is left for the next run
+      if (error instanceof ApiError && [401, 403].includes(error.statusCode)) throw error;
+      console.error("Failed to process an overdue reservation");
+      continue;
+    }
+    if (!result) continue;
+
+    const { cancelled, atFault } = result;
+    const notify = atFault ? notifyReservationNoShow : notifyReservationUnavailable;
+    await afterCommit("no-show notification", () => notify(cancelled.userId, cancelled.id));
     cancelledReservations.push(cancelled);
   }
 
@@ -331,50 +420,14 @@ export async function processNoShowReservations() {
 }
 
 /**
- * Force stop an active charging session without creating a payment
+ * Force stop an active charging session without creating a payment (ADMIN)
  */
-export async function abortActiveSession(sessionId: string) {
-  // get session by id
-  const session = await prisma.chargingSession.findUnique({
-    where: { id: sessionId },
-  });
-
-  // if session not found, throw an error
-  if (!session) {
-    throw new ApiError(404, "Charging session not found");
-  }
-
-  // if session is not active, throw an error
-  if (session.status !== SessionStatus.ACTIVE) {
-    throw new ApiError(409, "Only active sessions can be aborted");
-  }
-
-  // abort the active session
-  return prisma.$transaction(async (transaction) => {
-    // free the charger
-    await transaction.charger.update({
-      where: { id: session.chargerId },
-      data: {
-        status: ChargerStatus.AVAILABLE,
-      },
-    });
-
-    // cancel the reservation
-    await transaction.reservation.update({
-      where: { id: session.reservationId },
-      data: {
-        status: ReservationStatus.CANCELLED,
-      },
-    });
-
-    // update session status to aborted
-    return transaction.chargingSession.update({
-      where: { id: session.id },
-      data: {
-        endedAt: new Date(),
-        status: SessionStatus.ABORTED,
-      },
-      select: sessionSelect,
-    });
-  });
+export async function abortActiveSession(sessionId: string, actor: Actor) {
+  return endActiveSession(
+    sessionId,
+    actor,
+    assertAdmin,
+    "Only active sessions can be aborted",
+    { session: SessionStatus.ABORTED, reservation: ReservationStatus.CANCELLED },
+  );
 }

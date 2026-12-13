@@ -10,6 +10,7 @@ import {
     createCharger,
     updateCharger,
 } from "./chargers.service";
+import { actorFrom } from "../../utils/actor";
 import { ApiError } from "../../utils/ApiError";
 
 /**
@@ -83,7 +84,7 @@ export async function updateChargerController(req: Request, res: Response) {
     if (typeof id !== "string") {
         throw new ApiError(400, "Invalid charger id");
     }
-    const updatedCharger = await updateCharger(id, req.body);
+    const updatedCharger = await updateCharger(actorFrom(req), id, req.body);
 
     return res.status(200).json({
         success: true,

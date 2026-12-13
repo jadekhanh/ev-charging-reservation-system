@@ -3,6 +3,7 @@
  */
 import { BillingType, PaymentStatus, PowerLevel } from "@prisma/client";
 import prisma from "../../config/prisma";
+import { afterCommit } from "../../utils/afterCommit";
 import { ApiError } from "../../utils/ApiError";
 import {
   notifyPaymentPaid,
@@ -273,11 +274,13 @@ export async function createPaymentForSession(
     });
 
     // notify the user that their payment was paid
-    await notifyPaymentPaid(
-      paidPayment.userId,
-      paidPayment.id,
-      paidPayment.amountCents,
-      paidPayment.currency,
+    await afterCommit("payment notification", () =>
+      notifyPaymentPaid(
+        paidPayment.userId,
+        paidPayment.id,
+        paidPayment.amountCents,
+        paidPayment.currency,
+      ),
     );
 
     return paidPayment;

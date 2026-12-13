@@ -19,7 +19,11 @@ import {
   loadActor,
 } from "../../utils/actor";
 import { boundedRedis } from "../../utils/boundedRedis";
-import { lockChargers, runLockingTransaction } from "../../utils/chargerRowLock";
+import {
+  lockChargers,
+  lockReservationRow,
+  runLockingTransaction,
+} from "../../utils/chargerRowLock";
 import { compareAndDelete } from "../../utils/compareAndDelete";
 import { isDeadlock } from "../../utils/dbErrors";
 import {
@@ -150,10 +154,6 @@ export async function getReservationById(actor: Actor, id: string) {
   }
   assertOwnerOrAdmin(current, reservation.userId);
   return reservation;
-}
-
-function lockReservationRow(tx: Prisma.TransactionClient, id: string) {
-  return tx.$queryRaw`SELECT id FROM "Reservation" WHERE id = ${id} FOR UPDATE`;
 }
 
 /**

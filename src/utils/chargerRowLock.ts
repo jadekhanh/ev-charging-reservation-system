@@ -43,3 +43,13 @@ export async function lockChargers(tx: Prisma.TransactionClient, chargerIds: str
         }
     }
 }
+
+/** Only after lockChargers, when a charger is involved. */
+export function lockReservationRow(tx: Prisma.TransactionClient, id: string) {
+    return tx.$queryRaw`SELECT id FROM "Reservation" WHERE id = ${id} FOR UPDATE`;
+}
+
+/** Only after lockReservationRow. */
+export function lockSessionRow(tx: Prisma.TransactionClient, id: string) {
+    return tx.$queryRaw`SELECT id FROM "ChargingSession" WHERE id = ${id} FOR UPDATE`;
+}
