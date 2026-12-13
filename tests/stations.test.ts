@@ -26,6 +26,9 @@ const inputStation = {
   longitude: -71.0589,
 };
 
+const ADMIN_ID = "plushie-admin-id";
+const CUSTOMER_ID = "plushie-customer-id";
+
 /**
  * Test suite for stations API
  */
@@ -33,6 +36,13 @@ describe("Stations API", () => {
   // before each test, delete all notifications, payments, sessions, pricing rules, reservations, chargers, stations, and users
   beforeEach(async () => {
     await resetState({ redis: false });
+    // tokens are only accepted for users that exist, with the role stored here
+    await prisma.user.createMany({
+      data: [
+        { id: ADMIN_ID, email: "admin@plushies.test", passwordHash: "unused", role: UserRole.ADMIN },
+        { id: CUSTOMER_ID, email: "customer@plushies.test", passwordHash: "unused" },
+      ],
+    });
   });
 
   it("should reject if someone without token wants to get all stations", async () => {
@@ -47,7 +57,7 @@ describe("Stations API", () => {
 
   it("should allow a customer to get all stations", async () => {
     // create a customer token
-    const customerToken = createTestToken("plushie-test-id", UserRole.CUSTOMER);
+    const customerToken = createTestToken(CUSTOMER_ID, UserRole.CUSTOMER);
 
     // create a response to get all stations with customer token
     const response = await request(app)
@@ -62,7 +72,7 @@ describe("Stations API", () => {
 
   it("should allow an admin to create a station", async () => {
     // create an admin token
-    const adminToken = createTestToken("plushie-test-id", UserRole.ADMIN);
+    const adminToken = createTestToken(ADMIN_ID, UserRole.ADMIN);
 
     // create a response to create a station with admin token
     const response = await request(app)
@@ -80,7 +90,7 @@ describe("Stations API", () => {
 
   it("should allow an admin to get all stations", async () => {
     // create an admin token
-    const adminToken = createTestToken("plushie-test-id", UserRole.ADMIN);
+    const adminToken = createTestToken(ADMIN_ID, UserRole.ADMIN);
 
     // create a station
     await prisma.station.create({
@@ -102,7 +112,7 @@ describe("Stations API", () => {
 
   it("should allow an admin to get a station by its id", async () => {
     // create an admin token
-    const adminToken = createTestToken("plushie-test-id", UserRole.ADMIN);
+    const adminToken = createTestToken(ADMIN_ID, UserRole.ADMIN);
 
     // create a station
     const station = await prisma.station.create({
@@ -124,7 +134,7 @@ describe("Stations API", () => {
 
   it("should allow an admin to update a station by its id", async () => {
     // create an admin token
-    const adminToken = createTestToken("plushie-test-id", UserRole.ADMIN);
+    const adminToken = createTestToken(ADMIN_ID, UserRole.ADMIN);
 
     // create a station
     const station = await prisma.station.create({
@@ -155,7 +165,7 @@ describe("Stations API", () => {
 
   it("should allow an admin to delete a station by its id", async () => {
     // create an admin token
-    const adminToken = createTestToken("plushie-test-id", UserRole.ADMIN);
+    const adminToken = createTestToken(ADMIN_ID, UserRole.ADMIN);
 
     // create a station
     const station = await prisma.station.create({
@@ -182,7 +192,7 @@ describe("Stations API", () => {
 
   it("should reject when a customer wants to create a station", async () => {
     // create a customer token
-    const customerToken = createTestToken("plushie-test-id", UserRole.CUSTOMER);
+    const customerToken = createTestToken(CUSTOMER_ID, UserRole.CUSTOMER);
 
     // create a response to create a station with this customer token
     const response = await request(app)
@@ -198,7 +208,7 @@ describe("Stations API", () => {
 
   it("should reject when an admin creates a station with invalid request body", async () => {
     // create an admin token
-    const adminToken = createTestToken("plushie-test-id", UserRole.ADMIN);
+    const adminToken = createTestToken(ADMIN_ID, UserRole.ADMIN);
 
     // create a response to create a station with invalid request body with admin token
     const response = await request(app)

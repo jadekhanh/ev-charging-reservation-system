@@ -11,7 +11,7 @@ Developed by Phuong Khanh Tran
 ### Authentication & Authorization
 
 - Public user registration and login with JWT authentication and bcrypt password hashing. Registration always creates a CUSTOMER; a `role` field is ignored
-- Role-based route protection for ADMIN and CUSTOMER users
+- Role-based route protection for ADMIN and CUSTOMER users, using the role stored in the database on every request; deleted users are refused
 - User management is authorized against the role stored in the database. Customers can change only their own email and password (with `currentPassword`) and see only their own reservations; admins manage users but cannot change their own role; the last admin cannot be deleted or demoted
 - Reading, updating, cancelling and deleting reservations is authorized against the role stored in the database. Customers reach only their own; only admins can update (`startTime`, `endTime`, `chargerId`, as ISO 8601) a CONFIRMED reservation with no charging session, and the station follows the charger
 - Only the user who created a reservation hold can confirm it, admins included; the charger must belong to the station
@@ -26,7 +26,7 @@ Developed by Phuong Khanh Tran
 - Request validation now drops body fields a route's schema does not declare. Declared fields such as `role`, `userId` and times still need authorization and service-level checks.
 - Data written through undeclared fields before that change (for example forged sessions, payments or password hashes) is not detected.
 - Double booking is not prevented by the database. Releasing a hold lock can remove a lock another request holds, confirming takes no charger lock (two simultaneous confirmations of one hold can double book), and check-in and no-show processing act on earlier reads and can race an update.
-- Outside user management and reservation access, a token keeps its role until it expires, even if the user is demoted or deleted. Changing a password does not revoke tokens.
+- Changing a password does not revoke tokens, and there is no logout or revocation: a stolen token works until it expires (1 day).
 - Accounts that registered or promoted themselves as ADMIN keep that role until reviewed.
 
 **Check existing pricing rules:** Partial pricing-rule updates no longer apply creation defaults to omitted fields. Rules already changed by that earlier bug (currency reset to USD, or a disabled rule reactivated) are not repaired: review each rule's `currency` and `isActive`.
