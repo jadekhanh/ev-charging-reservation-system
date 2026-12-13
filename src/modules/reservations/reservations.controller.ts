@@ -169,45 +169,27 @@ export async function cancelReservationController(req: Request, res: Response) {
 }
 
 /**
- * Create a reservation hold by its id
+ * Create a reservation hold
  * POST /api/reservations/hold
  */
 export async function createReservationHoldController(req: Request, res: Response) {
-    const userId = req.user?.id;
-
-    if (!userId) {
-        throw new ApiError(401, "Authentication required");
-    }
-
-    const reservation = await createReservationHold({
-        ...req.body,
-        userId,
-    });
+    const data = await createReservationHold(actorFrom(req), req.body);
 
     return res.status(201).json({
         success: true,
-        data: reservation,
+        data,
     });
 }
 
 /**
- * Confirm a reservation by its id
+ * Confirm a reservation from the caller's hold
  * POST /api/reservations/confirm
  */
 export async function confirmReservationController(req: Request, res: Response) {
-    const userId = req.user?.id;
-
-    if (!userId) {
-        throw new ApiError(401, "Authentication required");
-    }
-
-    const reservation = await confirmReservation({
-        ...req.body,
-        userId,
-    });
+    const data = await confirmReservation(actorFrom(req), req.body);
 
     return res.status(201).json({
         success: true,
-        data: reservation,
+        data,
     });
 }

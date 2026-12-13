@@ -14,6 +14,7 @@ Developed by Phuong Khanh Tran
 - Role-based route protection for ADMIN and CUSTOMER users
 - User management is authorized against the role stored in the database. Customers can change only their own email and password (with `currentPassword`) and see only their own reservations; admins manage users but cannot change their own role; the last admin cannot be deleted or demoted
 - Reading, updating, cancelling and deleting reservations is authorized against the role stored in the database. Customers reach only their own; only admins can update (`startTime`, `endTime`, `chargerId`, as ISO 8601) a CONFIRMED reservation with no charging session, and the station follows the charger
+- Only the user who created a reservation hold can confirm it, admins included; the charger must belong to the station
 - New passwords need at least 8 characters, at most 72 UTF-8 bytes and no NUL
 - Authenticated `/me` endpoint for session validation
 - Ownership checks on individual reservation, session, payment and notification routes. Authorization is **incomplete**: see below
@@ -24,8 +25,7 @@ Developed by Phuong Khanh Tran
 
 - Request validation now drops body fields a route's schema does not declare. Declared fields such as `role`, `userId` and times still need authorization and service-level checks.
 - Data written through undeclared fields before that change (for example forged sessions, payments or password hashes) is not detected.
-- Double booking is not prevented by the database. Releasing a hold lock can remove a lock another request holds, confirming takes no charger lock, and check-in and no-show processing act on earlier reads and can race an update.
-- Confirming a reservation does not check who created the hold.
+- Double booking is not prevented by the database. Releasing a hold lock can remove a lock another request holds, confirming takes no charger lock (two simultaneous confirmations of one hold can double book), and check-in and no-show processing act on earlier reads and can race an update.
 - Outside user management and reservation access, a token keeps its role until it expires, even if the user is demoted or deleted. Changing a password does not revoke tokens.
 - Accounts that registered or promoted themselves as ADMIN keep that role until reviewed.
 

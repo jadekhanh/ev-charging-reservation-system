@@ -41,3 +41,20 @@ export const updateReservationSchema = updateFields(
 
 /** The same rules for the service, which receives Date objects. */
 export const reservationUpdateSchema = updateFields(z.date());
+
+const storedTime = z.iso.datetime().transform((value) => new Date(value));
+
+/**
+ * A hold as stored in Redis. holdId makes each stored value unique; holds written before it
+ * existed (they live 5 minutes) do not have one.
+ */
+export const storedHoldSchema = z
+    .object({
+        holdId: z.uuid().optional(),
+        userId: z.uuid(),
+        stationId: z.uuid(),
+        chargerId: z.uuid(),
+        startTime: storedTime,
+        endTime: storedTime,
+    })
+    .refine((hold) => hold.endTime > hold.startTime);

@@ -1,6 +1,7 @@
 /**
  * Reservations service talks to database
  */
+import { randomUUID } from "node:crypto";
 import {
   ChargerStatus,
   Prisma,
@@ -19,18 +20,20 @@ import {
   loadActor,
 } from "../../utils/actor";
 import { withChargerLock } from "../../utils/chargerLock";
+import { compareAndDelete } from "../../utils/compareAndDelete";
 import {
   createHoldKey,
   hasOverlappingHold,
 } from "../../utils/reservationHolds";
 import { notifyReservationConfirmed } from "../notifications/notifications.service";
-import { reservationUpdateSchema } from "./reservations.schema";
+import { reservationUpdateSchema, storedHoldSchema } from "./reservations.schema";
 
 /**
- * Expected data for createReservationHold(data), confirmReservation(data)
+ * Expected data for createReservationHold and confirmReservation. The owner is always the actor:
+ * userId is only checked for agreement.
  */
 type ReservationInput = {
-  userId: string;
+  userId?: string;
   stationId: string;
   chargerId: string;
   startTime: Date;
@@ -315,31 +318,90 @@ export async function cancelReservation(actor: Actor, id: string) {
   });
 }
 
+async function assertChargerAtStation(
+  db: Prisma.TransactionClient,
+  chargerId: string,
+  stationId: string,
+) {
+  const charger = await db.charger.findUnique({
+    where: { id: chargerId },
+    select: { stationId: true },
+  });
+  if (!charger) {
+    throw new ApiError(404, "Charger not found");
+  }
+  if (charger.stationId !== stationId) {
+    throw new ApiError(409, "Charger does not belong to this station");
+  }
+}
+
+/** Never deletes or repairs a bad value: it expires on its own. */
+function parseStoredHold(raw: string, requested: ReservationInput) {
+  let value: unknown;
+  try {
+    value = JSON.parse(raw);
+  } catch {
+    value = undefined;
+  }
+  const parsed = storedHoldSchema.safeParse(value);
+  // the content must agree with the key it was found under
+  if (
+    !parsed.success ||
+    parsed.data.chargerId !== requested.chargerId ||
+    parsed.data.startTime.getTime() !== requested.startTime.getTime() ||
+    parsed.data.endTime.getTime() !== requested.endTime.getTime()
+  ) {
+    throw new ApiError(409, "Reservation hold is invalid");
+  }
+  return parsed.data;
+}
+
 /**
- * Confirm a new reservation from existing Redis reservation hold
+ * Confirm a new reservation from existing Redis reservation hold. Only the user who created the
+ * hold may confirm it, ADMIN included. The reservation is built from the stored hold, and a
+ * refused attempt writes nothing to Redis or the database.
  */
-export async function confirmReservation(data: ReservationInput) {
+export async function confirmReservation(actor: Actor, data: ReservationInput) {
+  const current = await loadActor(prisma, actor);
+  if (Number.isNaN(data.startTime.getTime()) || Number.isNaN(data.endTime.getTime())) {
+    throw new ApiError(400, "Invalid reservation time");
+  }
   const holdKey = createHoldKey(data.chargerId, data.startTime, data.endTime);
 
   // check if we have a reservation hold first
-  const existingHold = await redis.get(holdKey);
-  if (!existingHold) {
+  const storedValue = await redis.get(holdKey);
+  if (!storedValue) {
     throw new ApiError(409, "Reservation hold expired or does not exist");
+  }
+  const hold = parseStoredHold(storedValue, data);
+
+  if (hold.userId !== current.id) {
+    throw forbidden("This reservation hold belongs to another user");
+  }
+  if (
+    (data.userId !== undefined && data.userId !== hold.userId) ||
+    data.stationId !== hold.stationId
+  ) {
+    throw new ApiError(409, "Request does not match the reservation hold");
   }
 
   // check if there exists a reservation that overlaps this time slot at this charger
   const reservation = await prisma.$transaction(async (tx) => {
+    await loadActor(tx, actor);
+    // the charger may have moved since the hold was created
+    await assertChargerAtStation(tx, hold.chargerId, hold.stationId);
+
     const existingReservation = await tx.reservation.findFirst({
       where: {
-        chargerId: data.chargerId,
+        chargerId: hold.chargerId,
         status: {
           not: ReservationStatus.CANCELLED,
         },
         startTime: {
-          lt: data.endTime,
+          lt: hold.endTime,
         },
         endTime: {
-          gt: data.startTime,
+          gt: hold.startTime,
         },
       },
     });
@@ -349,18 +411,22 @@ export async function confirmReservation(data: ReservationInput) {
       throw new ApiError(409, "This charger time slot is already reserved");
     }
 
-    // if not, create a new one
+    // if not, create a new one, from the stored hold only
     return tx.reservation.create({
       data: {
-        ...data,
+        userId: hold.userId,
+        stationId: hold.stationId,
+        chargerId: hold.chargerId,
+        startTime: hold.startTime,
+        endTime: hold.endTime,
         status: ReservationStatus.CONFIRMED,
       },
       select: reservationSelect,
     });
   });
 
-  // delete the Redis reservation hold
-  await redis.del(holdKey);
+  // delete the Redis reservation hold, unless it has been replaced meanwhile
+  await compareAndDelete(holdKey, storedValue);
 
   // notify the user that their reservation was confirmed
   await notifyReservationConfirmed(reservation.userId, reservation.id);
@@ -371,7 +437,25 @@ export async function confirmReservation(data: ReservationInput) {
 /**
  * Create a temporary reservation hold using Redis
  */
-export async function createReservationHold(data: ReservationInput) {
+export async function createReservationHold(actor: Actor, data: ReservationInput) {
+  const userId = (await loadActor(prisma, actor)).id;
+  if (data.userId !== undefined && data.userId !== userId) {
+    throw new ApiError(409, "userId does not match the authenticated user");
+  }
+  // also false for invalid dates
+  if (!(data.endTime > data.startTime)) {
+    throw new ApiError(400, "endTime must be after startTime");
+  }
+  await assertChargerAtStation(prisma, data.chargerId, data.stationId);
+
+  const hold = {
+    userId,
+    stationId: data.stationId,
+    chargerId: data.chargerId,
+    startTime: data.startTime,
+    endTime: data.endTime,
+  };
+
   // short distributed lock for this charger
   const lockKey = `lock:${data.chargerId}`;
 
@@ -412,7 +496,7 @@ export async function createReservationHold(data: ReservationInput) {
     const holdKey = createHoldKey(data.chargerId, data.startTime, data.endTime);
 
     // store temporary hold for 5 minutes
-    await redis.set(holdKey, JSON.stringify(data), {
+    await redis.set(holdKey, JSON.stringify({ holdId: randomUUID(), ...hold }), {
       EX: 300,
       NX: true,
     });
@@ -421,7 +505,7 @@ export async function createReservationHold(data: ReservationInput) {
     return {
       holdKey,
       expiresInSeconds: 300,
-      ...data,
+      ...hold,
     };
   } finally {
     // always release lock even if request fails
