@@ -40,7 +40,7 @@ Single Express 5 + TypeScript REST API: PostgreSQL via Prisma, Redis for reserva
 ### Module pattern
 Each feature in `src/modules/<name>/` has `*.routes.ts` → `*.controller.ts` → `*.service.ts`, plus `*.schema.ts` (Zod):
 - **Routes** chain `requireAuth`, `allowRole(...)` (`src/middleware/auth.middleware.ts`), `validateRequest(schema, "body"|"query"|"params")`, and `asyncHandler(controller)`. For bodies, `validateRequest` replaces `req.body` with the parsed data (undeclared fields are dropped; declared fields still need authorization). Query and params keep the older `Object.assign` merge. Express 5 re-parses `req.query` on each read, so query changes do not persist and controllers convert and pick fields themselves. Params are not sanitized by replacement; no current route validates params. Swagger docs come from JSDoc on the route files.
-- **Controllers** handle HTTP concerns and read `req.user` (typed in `src/types/express.d.ts`). Ownership checks also live here, where they exist. The users module is the exception: its routes have no `allowRole`, and `users.service.ts` authorizes every call with the actor's role reloaded from the database. Keep it that way.
+- **Controllers** handle HTTP concerns and read `req.user` (typed in `src/types/express.d.ts`). Ownership checks also live here, where they exist. The exceptions are users and reservation read/update/cancel/delete (including the station, charger and user listings): those routes have no `allowRole`, and the service takes an `Actor` (id only) and reloads the role from the database (`src/utils/actor.ts`). Keep it that way.
 - **Services** hold all Prisma/Redis access and business rules. They signal errors by throwing `ApiError(status, message)` (`src/utils/ApiError.ts`). `src/middleware/error.middleware.ts` maps `ApiError` plus Prisma P2002→409 and P2025→404. Responses are `{ success, data | message }`.
 - `prisma` and `redis` are singletons from `src/config/`. All env access goes through `src/config/env.ts`, which throws at import if a required var is missing.
 
@@ -63,12 +63,13 @@ Edit `prisma/schema.prisma`, run `npm run db:migrate -- --name <name>`, and, if 
 
 **Intended:** ADMIN can access everything. A CUSTOMER may only read or modify their own reservations, sessions, payments and notifications.
 
-**Implemented:** roles are enforced per route with `allowRole`, except user management (service layer, database role). Elsewhere ownership checks are ad hoc in controllers and **incomplete**. Known gaps, verified in code:
+**Implemented:** roles are enforced per route with `allowRole`, except user management and reservation access (service layer, database role). Elsewhere ownership checks are ad hoc in controllers and **incomplete**. Known gaps, verified in code:
 - Public registration always creates CUSTOMER. The supported way to create the first ADMIN is the operator script (`npm run bootstrap:admin`, see README; advisory lock key `724301, 1`); it rejects certificate-verification URL parameters. Admins can also grant ADMIN through the users API.
 - User writes take the same advisory lock as bootstrap and check actor, stored password hash and last admin inside that transaction. Deleting a user with related records returns 409.
 - New passwords go through `src/utils/password.ts` (min 8, max 72 bytes, no NUL). The error handler logs only name, code, method and path for `/api/auth`, `/api/users` and body-parser errors.
-- `requireAuth` trusts the token's role until expiry outside user management, and password changes revoke no tokens. Admins self-registered or self-promoted keep their role until reviewed.
-- `PUT /api/reservations/:id` passes the validated body straight to `updateReservation`. A customer can change `userId`, `stationId`, `chargerId` and times, and there is no overlap re-check.
+- `requireAuth` trusts the token's role until expiry outside user management and reservation access, and password changes revoke no tokens. Admins self-registered or self-promoted keep their role until reviewed.
+- `PUT /api/reservations/:id` is ADMIN only: `startTime`, `endTime`, `chargerId` (anything else is 400), CONFIRMED with no session, station derived from the charger. It takes `lock:{chargerId}` with an owner token (`src/utils/chargerLock.ts`), locks the reservation row, then checks holds before reservations. Update, cancel and delete re-read actor and state after locking the row.
+- Concurrency gaps left for Task 05: no database overlap constraint; `createReservationHold` releases `lock:{chargerId}` with a plain `del`, so it can remove another holder's lock; `confirmReservation` takes no charger lock; check-in and no-show processing act on reads made before their writes and can overwrite or race an update or cancel.
 - `confirmReservation` does not verify that the hold belongs to the confirming user.
 - `prisma/seed.ts` stores plain strings, not bcrypt hashes, as `passwordHash`, so seeded users cannot log in.
 

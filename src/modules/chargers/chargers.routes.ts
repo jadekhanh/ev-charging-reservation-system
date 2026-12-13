@@ -33,7 +33,8 @@ router.get("/", requireAuth, allowRole(UserRole.ADMIN, UserRole.CUSTOMER), async
  * Get all reservations belonging to a charger
  * GET /api/chargers/:chargerId/reservations
  */
-router.get("/:chargerId/reservations", requireAuth, allowRole(UserRole.ADMIN), asyncHandler(getReservationsByChargerIdController));
+// authorized in the reservations service
+router.get("/:chargerId/reservations", requireAuth, asyncHandler(getReservationsByChargerIdController));
 
 /**
  * Get a charger by its id

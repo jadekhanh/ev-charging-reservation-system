@@ -8,12 +8,9 @@ import { Prisma, UserRole } from "@prisma/client";
 import bcrypt from "bcrypt";
 import prisma from "../../config/prisma";
 import { ADMIN_BOOTSTRAP_LOCK } from "../auth/bootstrapAdmin";
-import { getReservationsByUserId } from "../reservations/reservations.service";
 import { ApiError } from "../../utils/ApiError";
+import { Actor, CurrentActor, assertAdmin, loadActor } from "../../utils/actor";
 import { hashPassword } from "../../utils/password";
-
-/** Who is calling. Deliberately no role: it is read from the database. */
-export type Actor = { id: string };
 
 type CreateUserInput = {
     email: string;
@@ -23,26 +20,8 @@ type CreateUserInput = {
 
 type UpdateUserInput = Partial<CreateUserInput> & { currentPassword?: string };
 
-type CurrentActor = { id: string; role: UserRole };
-
 // never includes passwordHash
 const userSelect = { id: true, email: true, role: true } as const;
-
-const forbidden = () => new ApiError(403, "Do not have permission to access");
-
-async function loadActor(db: Prisma.TransactionClient, actor: Actor): Promise<CurrentActor> {
-    const current = actor.id
-        ? await db.user.findUnique({ where: { id: actor.id }, select: { id: true, role: true } })
-        : null;
-    if (!current) {
-        throw new ApiError(401, "Authentication required");
-    }
-    return current;
-}
-
-function assertAdmin(current: CurrentActor) {
-    if (current.role !== UserRole.ADMIN) throw forbidden();
-}
 
 function assertMayUpdate(current: CurrentActor, targetId: string, input: UpdateUserInput) {
     const self = current.id === targetId;
@@ -124,15 +103,6 @@ export async function getUserById(actor: Actor, id: string) {
         throw new ApiError(404, "User not found");
     }
     return user;
-}
-
-/**
- * Get a user's reservations (that user or ADMIN)
- */
-export async function getUserReservations(actor: Actor, userId: string) {
-    const current = await loadActor(prisma, actor);
-    if (current.id !== userId) assertAdmin(current);
-    return getReservationsByUserId(userId);
 }
 
 /**

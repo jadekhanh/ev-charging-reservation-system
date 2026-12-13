@@ -119,7 +119,7 @@ describe("Mass assignment protection", () => {
     expect(await prisma.chargingSession.count()).toBe(0);
   });
 
-  it("updates reservation times without changing status, session or payment", async () => {
+  it("never changes protected reservation fields, session or payment", async () => {
     const { user, auth } = await createUser();
     const { station, charger } = await createCharger();
     const ids = { userId: user.id, stationId: station.id, chargerId: charger.id };
@@ -144,28 +144,29 @@ describe("Mass assignment protection", () => {
       },
     });
     const { startTime, endTime } = slot(48);
-
-    const response = await request(app)
-      .put(`/api/reservations/${reservation.id}`)
-      .set("Authorization", auth)
-      .send({
-        startTime,
-        endTime,
-        status: ReservationStatus.COMPLETED,
-        createdAt: OLD_DATE,
-        chargingSession: { update: { kwhDelivered: 0 } },
-        payments: {
-          updateMany: {
-            where: {},
-            data: { amountCents: 1, status: PaymentStatus.REFUNDED },
-          },
+    const admin = await createUser(UserRole.ADMIN);
+    const injected = {
+      status: ReservationStatus.COMPLETED,
+      createdAt: OLD_DATE,
+      chargingSession: { update: { kwhDelivered: 0 } },
+      payments: {
+        updateMany: {
+          where: {},
+          data: { amountCents: 1, status: PaymentStatus.REFUNDED },
         },
-      });
+      },
+    };
+    const put = (token: string, body: object) =>
+      request(app).put(`/api/reservations/${reservation.id}`).set("Authorization", token).send(body);
 
-    expect(response.status).toBe(200);
-    const stored = await prisma.reservation.findUniqueOrThrow({ where: { id: reservation.id } });
-    expect(stored).toMatchObject({ startTime, endTime, status: ReservationStatus.CONFIRMED });
-    expect(stored.createdAt).toEqual(reservation.createdAt);
+    expect((await put(auth, { startTime, endTime })).status).toBe(403);
+    expect((await put(admin.auth, { startTime, endTime, ...injected })).status).toBe(400);
+    // a reservation with a charging session cannot be moved at all
+    expect((await put(admin.auth, { startTime, endTime })).status).toBe(409);
+
+    expect(await prisma.reservation.findUnique({ where: { id: reservation.id } })).toEqual(
+      reservation,
+    );
     expect(await prisma.chargingSession.findUnique({ where: { id: session.id } })).toEqual(session);
     expect(await prisma.payment.findUnique({ where: { id: payment.id } })).toEqual(payment);
   });

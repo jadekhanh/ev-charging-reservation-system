@@ -4,7 +4,6 @@
  */
 import {Request, Response} from "express"
 import {
-    Actor,
     getAllUsers,
     getUserById,
     deleteUser,
@@ -12,13 +11,7 @@ import {
     updateUser,
 } from "./users.service";
 import { ApiError } from "../../utils/ApiError";
-
-export function actorFrom(req: Request): Actor {
-    if (!req.user?.id) {
-        throw new ApiError(401, "Authentication required");
-    }
-    return { id: req.user.id };
-}
+import { actorFrom } from "../../utils/actor";
 
 function userIdParam(req: Request): string {
     const {id} = req.params;

@@ -1,5 +1,6 @@
 /**
- * Reservations controller handles HTTP requests/responses for reservations routes
+ * Reservations controller handles HTTP requests/responses for reservations routes.
+ * Reading and changing reservations is authorized in reservations.service.ts.
  */
 import {Request, Response} from "express"
 import {
@@ -15,20 +16,50 @@ import {
     confirmReservation,
 } from "./reservations.service";
 import { ApiError } from "../../utils/ApiError";
-import { getUserReservations } from "../users/users.service";
-import { actorFrom } from "../users/users.controller";
-import { UserRole } from "@prisma/client";
+import { actorFrom } from "../../utils/actor";
+
+function reservationParam(req: Request): string {
+    const value = req.params.id;
+    if (typeof value !== "string") {
+        throw new ApiError(400, "Invalid reservation id");
+    }
+    return value;
+}
+
+function stationParam(req: Request): string {
+    const value = req.params.stationId;
+    if (typeof value !== "string") {
+        throw new ApiError(400, "Invalid station id");
+    }
+    return value;
+}
+
+function userParam(req: Request): string {
+    const value = req.params.userId;
+    if (typeof value !== "string") {
+        throw new ApiError(400, "Invalid user id");
+    }
+    return value;
+}
+
+function chargerParam(req: Request): string {
+    const value = req.params.chargerId;
+    if (typeof value !== "string") {
+        throw new ApiError(400, "Invalid charger id");
+    }
+    return value;
+}
 
 /**
  * Get all reservations
  * GET /api/reservations
  */
 export async function getReservationsController(req: Request, res: Response) {
-    const reservations = await getAllReservations();
+    const data = await getAllReservations(actorFrom(req));
 
     return res.status(200).json({
         success: true,
-        data: reservations,
+        data,
     });
 }
 
@@ -37,17 +68,12 @@ export async function getReservationsController(req: Request, res: Response) {
  * GET /api/reservations/me
  */
 export async function getMyReservationsController(req: Request, res: Response) {
-    const userId = req.user?.id;
-
-    if (!userId) {
-        throw new ApiError(401, "Authentication required");
-    }
-
-    const reservations = await getReservationsByUserId(userId);
+    const actor = actorFrom(req);
+    const data = await getReservationsByUserId(actor, actor.id);
 
     return res.status(200).json({
         success: true,
-        data: reservations,
+        data,
     });
 }
 
@@ -56,15 +82,11 @@ export async function getMyReservationsController(req: Request, res: Response) {
  * GET /api/stations/:stationId/reservations
  */
 export async function getReservationsByStationIdController(req: Request, res: Response) {
-    const {stationId} = req.params;
-    if (typeof stationId !== "string") {
-        throw new ApiError(400, "Invalid station id");
-    }
-    const reservations = await getReservationsByStationId(stationId);
+    const data = await getReservationsByStationId(actorFrom(req), stationParam(req));
 
     return res.status(200).json({
         success: true,
-        data: reservations,
+        data,
     });
 }
 
@@ -73,15 +95,11 @@ export async function getReservationsByStationIdController(req: Request, res: Re
  * GET /api/users/:userId/reservations
  */
 export async function getReservationsByUserIdController(req: Request, res: Response) {
-    const {userId} = req.params;
-    if (typeof userId !== "string") {
-        throw new ApiError(400, "Invalid user id");
-    }
-    const reservations = await getUserReservations(actorFrom(req), userId);
+    const data = await getReservationsByUserId(actorFrom(req), userParam(req));
 
     return res.status(200).json({
         success: true,
-        data: reservations,
+        data,
     });
 }
 
@@ -90,15 +108,11 @@ export async function getReservationsByUserIdController(req: Request, res: Respo
  * GET /api/chargers/:chargerId/reservations
  */
 export async function getReservationsByChargerIdController(req: Request, res: Response) {
-    const {chargerId} = req.params;
-    if (typeof chargerId !== "string") {
-        throw new ApiError(400, "Invalid charger id");
-    }
-    const reservations = await getReservationsByChargerId(chargerId);
+    const data = await getReservationsByChargerId(actorFrom(req), chargerParam(req));
 
     return res.status(200).json({
         success: true,
-        data: reservations,
+        data,
     });
 }
 
@@ -107,27 +121,11 @@ export async function getReservationsByChargerIdController(req: Request, res: Re
  * GET /api/reservations/:id
  */
 export async function getReservationByIdController(req: Request, res: Response) {
-    // check if user id is valid
-    const {id} = req.params;
-    if (typeof id !== "string") {
-        throw new ApiError(400, "Invalid reservation id");
-    }
-    // check if reservation exists
-    const reservation = await getReservationById(id);
-    if (!reservation) {
-        throw new ApiError(404, "Reservation not found");
-    }
-    // check if this user is a customer and is the customer assigned to current reservation
-    if (
-        req.user?.role === UserRole.CUSTOMER &&
-        reservation.userId !== req.user.id
-    ) {
-        throw new ApiError(403, "Do not have permission to access this reservation");
-    }
+    const data = await getReservationById(actorFrom(req), reservationParam(req));
 
     return res.status(200).json({
         success: true,
-        data: reservation,
+        data,
     });
 }
 
@@ -136,29 +134,11 @@ export async function getReservationByIdController(req: Request, res: Response) 
  * PUT /api/reservations/:id
  */
 export async function updateReservationController(req: Request, res: Response) {
-    // check if user id is valid
-    const {id} = req.params;
-    if (typeof id !== "string") {
-        throw new ApiError(400, "Invalid reservation id");
-    }
-    // check if reservation exists
-    const reservation = await getReservationById(id);
-    if (!reservation) {
-        throw new ApiError(404, "Reservation not found");
-    }
-    // check if this user is a customer not assigned to this reservation
-    if (
-        req.user?.role === UserRole.CUSTOMER &&
-        reservation.userId !== req.user.id
-    ) {
-        throw new ApiError(403, "Do not have permission to access this reservation");
-    }
-
-    const updatedReservation = await updateReservation(id, req.body);
+    const data = await updateReservation(actorFrom(req), reservationParam(req), req.body);
 
     return res.status(200).json({
         success: true,
-        data: updatedReservation,
+        data,
     });
 }
 
@@ -167,12 +147,7 @@ export async function updateReservationController(req: Request, res: Response) {
  * DELETE /api/reservations/:id
  */
 export async function deleteReservationController(req: Request, res: Response) {
-    // check if user id is valid
-    const {id} = req.params;
-    if (typeof id !== "string") {
-        throw new ApiError(400, "Invalid reservation id");
-    }
-    await deleteReservation(id);
+    await deleteReservation(actorFrom(req), reservationParam(req));
 
     return res.status(200).json({
         success: true,
@@ -185,28 +160,11 @@ export async function deleteReservationController(req: Request, res: Response) {
  * POST /api/reservations/:id/cancel
  */
 export async function cancelReservationController(req: Request, res: Response) {
-    // check if user id is valid
-    const {id} = req.params;
-    if (typeof id !== "string") {
-        throw new ApiError(400, "Invalid reservation id");
-    }
-    // check if reservation exists
-    const reservation = await getReservationById(id);
-    if (!reservation) {
-        throw new ApiError(404, "Reservation not found");
-    }
-    // check if this user is a customer not assigned to this reservation
-    if (
-        req.user?.role === UserRole.CUSTOMER &&
-        reservation.userId !== req.user.id
-    ) {
-        throw new ApiError(403, "Do not have permission to access this reservation");
-    }
-    const cancelledReservation = await cancelReservation(id);
+    const data = await cancelReservation(actorFrom(req), reservationParam(req));
 
     return res.status(200).json({
         success: true,
-        data: cancelledReservation,
+        data,
     });
 }
 

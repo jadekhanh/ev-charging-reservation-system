@@ -1,5 +1,6 @@
 /**
- * Reservation routes creates router for reservations module
+ * Reservation routes creates router for reservations module.
+ * Routes without allowRole are authorized in the service with the role stored in the database.
  */
 import {Router} from "express"
 import {
@@ -28,13 +29,13 @@ const router = Router();
  * Get all reservations
  * GET /api/reservations
  */
-router.get("/", requireAuth, allowRole(UserRole.ADMIN), asyncHandler(getReservationsController));
+router.get("/", requireAuth, asyncHandler(getReservationsController));
 
 /**
  * Get current user's reservations
  * GET /api/reservations/me
  */
-router.get("/me", requireAuth, allowRole(UserRole.ADMIN, UserRole.CUSTOMER), asyncHandler(getMyReservationsController));
+router.get("/me", requireAuth, asyncHandler(getMyReservationsController));
 
 /**
  * Create a reservation hold
@@ -52,24 +53,24 @@ router.post("/confirm", requireAuth, allowRole(UserRole.ADMIN, UserRole.CUSTOMER
  * Get a reservation by its id
  * GET /api/reservations/:id
  */
-router.get("/:id", requireAuth, allowRole(UserRole.ADMIN, UserRole.CUSTOMER), asyncHandler(getReservationByIdController));
+router.get("/:id", requireAuth, asyncHandler(getReservationByIdController));
 
 /**
  * Update reservation fields by its id
  * PUT /api/reservations/:id
  */
-router.put("/:id", requireAuth, allowRole(UserRole.ADMIN, UserRole.CUSTOMER), validateRequest(updateReservationSchema), asyncHandler(updateReservationController));
+router.put("/:id", requireAuth, validateRequest(updateReservationSchema), asyncHandler(updateReservationController));
 
 /**
  * Cancel a reservation by its id
  * POST /api/reservations/:id/cancel
  */
-router.post("/:id/cancel", requireAuth, allowRole(UserRole.ADMIN, UserRole.CUSTOMER), asyncHandler(cancelReservationController));
+router.post("/:id/cancel", requireAuth, asyncHandler(cancelReservationController));
 
 /**
  * Delete a reservation by its id
  * DELETE /api/reservations/:id
  */
-router.delete("/:id", requireAuth, allowRole(UserRole.ADMIN), asyncHandler(deleteReservationController));
+router.delete("/:id", requireAuth, asyncHandler(deleteReservationController));
 
 export default router;
