@@ -19,13 +19,16 @@ Developed by Phuong Khanh Tran
 
 **Deployment is blocked until these are fixed.**
 
-- Any CUSTOMER can call `PUT /api/users/:id` for **any** user. They can make themselves ADMIN, change another user's role or email, or overwrite a `passwordHash` and take over that account (other users require their ID).
-- Request validation keeps unknown body fields, which is how `passwordHash` reaches that update.
+- Any CUSTOMER can call `PUT /api/users/:id` for **any** user. They can make themselves ADMIN, or change another user's role or email (other users require their ID).
+- Request validation now drops body fields a route's schema does not declare. Declared fields such as `role`, `userId` and times still need authorization and service-level checks.
+- Data written through undeclared fields before that change (for example forged sessions, payments or password hashes) is not detected.
 - Any CUSTOMER can read another user's reservations through `GET /api/users/:userId/reservations`.
-- A reservation's owner can change its user, charger, times and status with `PUT /api/reservations/:id`, with no overlap check.
+- A reservation's owner can change its user, station, charger and times with `PUT /api/reservations/:id`, with no overlap check.
 - Confirming a reservation does not check who created the hold.
 - A token keeps its role until it expires, even if the user is demoted or deleted.
 - Accounts that registered or promoted themselves as ADMIN keep that role until reviewed.
+
+**Known bug:** Partial pricing-rule updates apply creation defaults to omitted fields: omitted currency becomes USD, and omitted isActive becomes true. This can unintentionally reactivate a disabled rule.
 
 ### Charging Station & Charger Management
 

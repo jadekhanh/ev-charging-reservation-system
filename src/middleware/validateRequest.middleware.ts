@@ -25,8 +25,16 @@ export function validateRequest(schema: z.ZodTypeAny, source: RequestValidationS
             });
         }
 
-        // if request [source] is valid, replace request body with clean validated data
-        Object.assign(req[source], result.data);
+        if (source === "body") {
+            // replace, never merge: fields the schema does not declare must not reach controllers.
+            // Fields it does declare still need their own authorization checks.
+            req.body = result.data;
+        } else {
+            // query and params are validated but NOT sanitized. Express 5 re-parses req.query on
+            // every read, so this has no effect for queries: controllers must convert values and
+            // pick fields themselves.
+            Object.assign(req[source], result.data);
+        }
         // validation passes, continue to controller
         next();
     };

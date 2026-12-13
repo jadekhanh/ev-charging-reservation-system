@@ -39,7 +39,7 @@ Single Express 5 + TypeScript REST API: PostgreSQL via Prisma, Redis for reserva
 
 ### Module pattern
 Each feature in `src/modules/<name>/` has `*.routes.ts` → `*.controller.ts` → `*.service.ts`, plus `*.schema.ts` (Zod):
-- **Routes** chain `requireAuth`, `allowRole(...)` (`src/middleware/auth.middleware.ts`), `validateRequest(schema, "body"|"query"|"params")`, and `asyncHandler(controller)`. Swagger docs come from JSDoc on the route files.
+- **Routes** chain `requireAuth`, `allowRole(...)` (`src/middleware/auth.middleware.ts`), `validateRequest(schema, "body"|"query"|"params")`, and `asyncHandler(controller)`. For bodies, `validateRequest` replaces `req.body` with the parsed data (undeclared fields are dropped; declared fields still need authorization). Query and params keep the older `Object.assign` merge. Express 5 re-parses `req.query` on each read, so query changes do not persist and controllers convert and pick fields themselves. Params are not sanitized by replacement; no current route validates params. Swagger docs come from JSDoc on the route files.
 - **Controllers** handle HTTP concerns and read `req.user` (typed in `src/types/express.d.ts`). Ownership checks also live here, where they exist.
 - **Services** hold all Prisma/Redis access and business rules. They signal errors by throwing `ApiError(status, message)` (`src/utils/ApiError.ts`). `src/middleware/error.middleware.ts` maps `ApiError` plus Prisma P2002→409 and P2025→404. Responses are `{ success, data | message }`.
 - `prisma` and `redis` are singletons from `src/config/`. All env access goes through `src/config/env.ts`, which throws at import if a required var is missing.
@@ -65,14 +65,16 @@ Edit `prisma/schema.prisma`, run `npm run db:migrate -- --name <name>`, and, if 
 
 **Implemented:** roles are enforced per route with `allowRole`. Ownership checks are ad hoc in controllers and **incomplete**. Known gaps, verified in code:
 - Public registration always creates CUSTOMER. The supported way to create the first ADMIN is the operator script (`npm run bootstrap:admin`, see README; advisory lock key `724301, 1`); it rejects certificate-verification URL parameters. It is not the only path while the next gap is open.
-- `PUT /api/users/:id` has no ownership or field check: any CUSTOMER can set any user's `role` (including their own to ADMIN), email or `passwordHash` (`users.controller.ts#updateUserController`; `validateRequest` keeps unknown fields).
+- `PUT /api/users/:id` has no ownership or field check: any CUSTOMER can set any user's `role` (including their own to ADMIN) or email (`users.controller.ts#updateUserController`).
 - `GET /api/users/:userId/reservations` lets any CUSTOMER read another user's reservations.
 - `requireAuth` trusts the token's role until expiry. Admins self-registered or self-promoted keep their role until reviewed.
-- `PUT /api/reservations/:id` passes the body straight to `updateReservation`. A customer can change `userId`, `chargerId` and times, and there is no overlap re-check.
+- `PUT /api/reservations/:id` passes the validated body straight to `updateReservation`. A customer can change `userId`, `stationId`, `chargerId` and times, and there is no overlap re-check.
 - `confirmReservation` does not verify that the hold belongs to the confirming user.
 - `prisma/seed.ts` stores plain strings, not bcrypt hashes, as `passwordHash`, so seeded users cannot log in.
 
 Do not assume a route is ownership-safe; read its controller.
+
+**Known bug (unfixed):** Partial pricing-rule updates apply creation defaults to omitted fields: omitted currency becomes USD, and omitted isActive becomes true. This can unintentionally reactivate a disabled rule.
 
 **Deployment is blocked** until these gaps are resolved (Task 04).
 
