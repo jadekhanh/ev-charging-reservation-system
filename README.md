@@ -28,7 +28,7 @@ Developed by Phuong Khanh Tran
 - A token keeps its role until it expires, even if the user is demoted or deleted.
 - Accounts that registered or promoted themselves as ADMIN keep that role until reviewed.
 
-**Known bug:** Partial pricing-rule updates apply creation defaults to omitted fields: omitted currency becomes USD, and omitted isActive becomes true. This can unintentionally reactivate a disabled rule.
+**Check existing pricing rules:** Partial pricing-rule updates no longer apply creation defaults to omitted fields. Rules already changed by that earlier bug (currency reset to USD, or a disabled rule reactivated) are not repaired: review each rule's `currency` and `isActive`.
 
 ### Charging Station & Charger Management
 

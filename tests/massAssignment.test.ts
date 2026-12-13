@@ -281,7 +281,6 @@ describe("Mass assignment protection", () => {
       station: { create: inputStation },
     };
 
-    // currency and isActive are left at their defaults: partial updates re-apply them today
     const created = await request(app)
       .post("/api/billing/pricing")
       .set("Authorization", auth)

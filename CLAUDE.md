@@ -74,7 +74,7 @@ Edit `prisma/schema.prisma`, run `npm run db:migrate -- --name <name>`, and, if 
 
 Do not assume a route is ownership-safe; read its controller.
 
-**Known bug (unfixed):** Partial pricing-rule updates apply creation defaults to omitted fields: omitted currency becomes USD, and omitted isActive becomes true. This can unintentionally reactivate a disabled rule.
+Partial pricing-rule updates no longer apply creation defaults to omitted fields. Rules already changed by that earlier bug (currency reset to USD, or a disabled rule reactivated) are not repaired: review each rule's `currency` and `isActive`. In `billing.schema.ts`, keep defaults out of the shared fields: Zod retains them through `.partial()`.
 
 **Deployment is blocked** until these gaps are resolved (Task 04).
 
