@@ -28,7 +28,6 @@ import {
   getReservationById,
   updateReservation,
 } from "../src/modules/reservations/reservations.service";
-import { withChargerLock } from "../src/utils/chargerLock";
 import { createHoldKey } from "../src/utils/reservationHolds";
 import { resetState } from "./support/resetState";
 
@@ -234,7 +233,6 @@ describe("reservation updates", () => {
       chargerId: destination.id,
       stationId: destination.stationId,
     });
-    expect(await redis.exists(`lock:${destination.id}`)).toBe(0);
   });
 
   it("rejects protected fields, even beside a valid one", async () => {
@@ -338,45 +336,6 @@ describe("reservation updates", () => {
 
     expect(await row(reservation.id)).toEqual(reservation);
     expect(await redis.get(key)).toBe(hold);
-    expect(await redis.exists(`lock:${charger.id}`)).toBe(0);
-  });
-
-  it("refuses while the charger is locked and does not remove the other lock", async () => {
-    const { admin, charger, reservation } = await scenario();
-    await redis.set(`lock:${charger.id}`, "someone-else", { EX: 30 });
-
-    expect((await put(reservation.id, admin.auth, { endTime: at(2) })).status).toBe(409);
-
-    expect(await row(reservation.id)).toEqual(reservation);
-    expect(await redis.get(`lock:${charger.id}`)).toBe("someone-else");
-  });
-});
-
-describe("charger lock release", () => {
-  it("removes its own lock, also when the work fails", async () => {
-    const id = crypto.randomUUID();
-
-    await withChargerLock(id, async () => {
-      expect(await redis.exists(`lock:${id}`)).toBe(1);
-    });
-    expect(await redis.exists(`lock:${id}`)).toBe(0);
-
-    await expect(
-      withChargerLock(id, async () => {
-        throw new Error("synthetic failure");
-      }),
-    ).rejects.toThrow("synthetic failure");
-    expect(await redis.exists(`lock:${id}`)).toBe(0);
-  });
-
-  it("leaves a lock that someone else took while the work ran", async () => {
-    const id = crypto.randomUUID();
-
-    await withChargerLock(id, async () => {
-      await redis.set(`lock:${id}`, "next-holder", { EX: 30 });
-    });
-
-    expect(await redis.get(`lock:${id}`)).toBe("next-holder");
   });
 });
 

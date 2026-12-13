@@ -1,31 +1,27 @@
 /**
  * The database refuses overlapping or empty reservations, whoever writes them.
  *
- * Races are forced with a SHARE table lock, which lets the application read but not insert. Every
- * wait is bounded and the lock is released even when an assertion fails.
+ * Races are forced by holding database locks from a second connection. Every wait is bounded and
+ * the lock is released even when an assertion fails.
  */
-import { ConnectorType, PowerLevel, Prisma, PrismaClient, ReservationStatus } from "@prisma/client";
+import { ConnectorType, PowerLevel, Prisma, ReservationStatus } from "@prisma/client";
 import jwt from "jsonwebtoken";
 import request from "supertest";
 import app from "../src/app";
 import { env } from "../src/config/env";
 import prisma from "../src/config/prisma";
-import { assertSafeDatabaseUrl } from "../src/config/testTargets";
 import redis from "../src/config/redis";
 import { confirmReservation } from "../src/modules/reservations/reservations.service";
 import { isReservationOverlapViolation } from "../src/utils/dbErrors";
+import { createLockObserver } from "./support/dbLocks";
 import { resetState } from "./support/resetState";
 
 const HOUR = 3_600_000;
 const base = Date.now() + 24 * HOUR;
 const at = (hours: number) => new Date(base + hours * HOUR);
-/** Below the 5s default timeout of the blocked application transactions. */
-const WAIT_MS = 3000;
 const CONFLICT = { success: false, message: "This charger time slot is already reserved" };
 
-assertSafeDatabaseUrl(env.DATABASE_URL);
-// its own pool: the lock holder and the poller must never wait behind the code under test
-const observer = new PrismaClient({ datasourceUrl: env.DATABASE_URL });
+const observer = createLockObserver();
 
 async function makeUser() {
   const user = await prisma.user.create({
@@ -71,53 +67,6 @@ function reservationData(
   };
 }
 
-async function waitForBlockedInserts(count: number) {
-  const deadline = Date.now() + WAIT_MS;
-  while (Date.now() < deadline) {
-    const [row] = await observer.$queryRaw<{ waiting: number }[]>`
-      SELECT count(*)::int AS waiting FROM pg_locks
-      WHERE NOT granted AND relation = '"Reservation"'::regclass`;
-    if (row.waiting >= count) return;
-    await new Promise((resolve) => setTimeout(resolve, 20));
-  }
-  throw new Error(`Timed out waiting for ${count} blocked insert(s)`);
-}
-
-/**
- * Holds a SHARE lock on Reservation until release(). `beforeCommit` runs in the locking
- * transaction, which may still write to the table.
- */
-async function lockInserts() {
-  let release!: (beforeCommit?: (tx: Prisma.TransactionClient) => Promise<unknown>) => void;
-  const released = new Promise<Parameters<typeof release>[0]>((resolve) => {
-    release = resolve;
-  });
-  let locked!: () => void;
-  const isLocked = new Promise<void>((resolve) => {
-    locked = resolve;
-  });
-
-  const done = observer.$transaction(
-    async (tx) => {
-      await tx.$executeRaw`SET LOCAL lock_timeout = '3s'`;
-      await tx.$executeRaw`LOCK TABLE "Reservation" IN SHARE MODE`;
-      locked();
-      const beforeCommit = await released;
-      await beforeCommit?.(tx);
-    },
-    // the backstop: Prisma rolls back, freeing the lock, if release() is never called
-    { maxWait: 2000, timeout: 10_000 },
-  );
-
-  await Promise.race([isLocked, done]);
-  return {
-    async release(beforeCommit?: (tx: Prisma.TransactionClient) => Promise<unknown>) {
-      release(beforeCommit);
-      await done;
-    },
-  };
-}
-
 /** An owner with a hold, and a way to start confirming it. */
 async function held() {
   const owner = await makeUser();
@@ -158,16 +107,16 @@ beforeEach(async () => {
 });
 
 afterAll(async () => {
-  await observer.$disconnect();
+  await observer.close();
 });
 
 describe("concurrent confirmations", () => {
-  it("creates one reservation when two confirms both pass the overlap check", async () => {
+  it("creates one reservation from two confirms queued on the charger", async () => {
     const { confirm } = await held();
-    const lock = await lockInserts();
+    const lock = await observer.holdReservationWrites();
     const attempts = [confirm(), confirm()];
     try {
-      await waitForBlockedInserts(2);
+      await observer.waitForBlocked(2);
     } finally {
       await lock.release();
       await Promise.allSettled(attempts);
@@ -175,18 +124,18 @@ describe("concurrent confirmations", () => {
 
     const responses = await Promise.all(attempts);
     expect(responses.map((r) => r.status).sort()).toEqual([201, 409]);
-    expect(responses.find((r) => r.status === 409)!.body).toEqual(CONFLICT);
+    // the loser sees either the committed reservation or the deleted hold
     expect(await prisma.reservation.count()).toBe(1);
   });
 
   it("answers 409 when a conflicting row commits after the overlap check", async () => {
     const { charger, confirm } = await held();
     const other = await makeUser();
-    const lock = await lockInserts();
+    const lock = await observer.holdReservationWrites();
     const attempt = confirm();
     let inserted = false;
     try {
-      await waitForBlockedInserts(1);
+      await observer.waitForBlocked(1);
       inserted = true;
     } finally {
       await lock.release(
@@ -308,18 +257,18 @@ describe("deadlocked insert", () => {
 
   it("is rolled back and retried once, with one reservation and one set of notifications", async () => {
     const { confirm } = await held();
-    const lock = await lockInserts();
+    const lock = await observer.holdReservationWrites();
     const attempt = confirm();
     let blocked = false;
     let rowsAfterDeadlock: number | undefined;
     try {
-      await waitForBlockedInserts(1);
+      await observer.waitForBlocked(1);
       blocked = true;
     } finally {
       await lock.release(
         blocked
           ? async (tx) => {
-              // the confirm has read Charger and waits for Reservation: asking for Charger closes
+              // the confirm has locked its Charger row and waits for Reservation: asking for the table closes
               // the cycle. Its deadlock check (1s) runs first, so it is always the victim.
               await tx.$executeRaw`SET LOCAL deadlock_timeout = '5s'`;
               // granted only once the confirm's transaction has been aborted and rolled back
@@ -338,6 +287,35 @@ describe("deadlocked insert", () => {
     expect(await holdKeys()).toEqual([]);
   });
 
+  it("revalidates the hold before the retry inserts", async () => {
+    const { confirm } = await held();
+    const lock = await observer.holdReservationWrites();
+    const attempt = confirm();
+    let blocked = false;
+    try {
+      await observer.waitForBlocked(1);
+      blocked = true;
+    } finally {
+      await lock.release(
+        blocked
+          ? async (tx) => {
+              await tx.$executeRaw`SET LOCAL deadlock_timeout = '5s'`;
+              await tx.$executeRaw`LOCK TABLE "Charger" IN ACCESS EXCLUSIVE MODE`;
+              // the first attempt is rolled back; the retry is waiting for the charger
+              await redis.del(await holdKeys());
+            }
+          : undefined,
+      );
+      await Promise.allSettled([attempt]);
+    }
+
+    const response = await attempt;
+    expect(response.status).toBe(409);
+    expect(response.body.message).toBe("Reservation hold expired or does not exist");
+    expect(await prisma.reservation.count()).toBe(0);
+    expect(await prisma.notification.count()).toBe(0);
+  });
+
   it("is not retried a second time", async () => {
     const { owner, body } = await held();
     const transaction = prisma.$transaction.bind(prisma);
@@ -346,6 +324,8 @@ describe("deadlocked insert", () => {
     ) =>
       transaction((tx) =>
         work({
+          $executeRaw: tx.$executeRaw.bind(tx),
+          $queryRaw: tx.$queryRaw.bind(tx),
           user: tx.user,
           charger: tx.charger,
           reservation: {

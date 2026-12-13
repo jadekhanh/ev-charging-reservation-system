@@ -25,7 +25,7 @@ Developed by Phuong Khanh Tran
 
 - Request validation now drops body fields a route's schema does not declare. Declared fields such as `role`, `userId` and times still need authorization and service-level checks.
 - Data written through undeclared fields before that change (for example forged sessions, payments or password hashes) is not detected.
-- Double booking is not prevented by the database. Releasing a hold lock can remove a lock another request holds, confirming takes no charger lock (two simultaneous confirmations of one hold can double book), and check-in and no-show processing act on earlier reads and can race an update.
+- Check-in, check-out, abort and no-show processing act on earlier reads and can race an update or cancellation.
 - Changing a password does not revoke tokens, and there is no logout or revocation: a stolen token works until it expires (1 day).
 - Accounts that registered or promoted themselves as ADMIN keep that role until reviewed.
 
@@ -87,11 +87,24 @@ Developed by Phuong Khanh Tran
 - Generate available charger time slots for a specific date
 - Automatic filtering of unavailable chargers with conflicting reservations or active holds
 
-### Redis-based Concurrency Handling
+### Booking Concurrency and Holds
 
 - Temporary Redis-backed reservation holds before booking confirmation
 - Automatic expiration of inactive reservation holds after 5 minutes
-- Reservation holds and confirmation conflict checks to prevent concurrent double booking
+- Holding, confirming and updating a booking take turns on the charger's PostgreSQL row, and PostgreSQL itself rejects overlapping reservations
+- Every reservation that is not `CANCELLED` blocks its time slot
+
+#### Failure behavior
+
+| Situation | Response |
+| --- | --- |
+| Charger still locked by another request after 3 seconds | 409 |
+| Redis fails or does not answer within 1 second | 503, nothing booked |
+| Hold cleanup or notification fails after a reservation is saved | 201; the hold expires on its own, and the notification is lost |
+
+A Redis deadline limits how long a request waits, not whether the command runs. A hold write that timed out is followed by one removal of that exact value. If Redis cannot be reached for that removal, a stray hold can block the slot for up to 5 minutes. It can never cause a double booking.
+
+**Deploying this change:** stop every old instance before starting new ones. Older versions lock in Redis, newer ones in PostgreSQL, so they do not exclude each other.
 
 ### Validation, Middleware & API Infrastructure
 
@@ -253,7 +266,7 @@ The project includes a total of 59 automated API and integration tests using Jes
 - Backend Framework: Express.js, RESTful APIs
 - Database: PostgreSQL
 - ORM: Prisma ORM for schema handling, database access, and transaction-safe booking
-- Caching & Locking: Redis for temporary reservation holds and concurrency-safe booking locks
+- Caching & Locking: Redis for temporary reservation holds; PostgreSQL row locks for booking concurrency
 - Payments: Stripe SDK with mock provider fallback
 - Notifications: mock provider for email delivery
 - Authentication & Authorization: JWT authentication, bcrypt password hashing, role-based access control

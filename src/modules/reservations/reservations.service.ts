@@ -10,7 +10,6 @@ import {
   UserRole,
 } from "@prisma/client";
 import prisma from "../../config/prisma";
-import redis from "../../config/redis";
 import { ApiError } from "../../utils/ApiError";
 import {
   Actor,
@@ -19,7 +18,8 @@ import {
   forbidden,
   loadActor,
 } from "../../utils/actor";
-import { withChargerLock } from "../../utils/chargerLock";
+import { boundedRedis } from "../../utils/boundedRedis";
+import { lockChargers, runLockingTransaction } from "../../utils/chargerRowLock";
 import { compareAndDelete } from "../../utils/compareAndDelete";
 import { isDeadlock } from "../../utils/dbErrors";
 import {
@@ -55,30 +55,36 @@ const reservationSelect = {
 };
 
 /**
- * Check if a confirmed reservation already exists for the a charger and time range
+ * The one overlap rule: every reservation that is not CANCELLED blocks its half-open interval.
+ * The database enforces the same rule (Reservation_no_overlap).
  */
 async function hasReservationConflict(
+  db: Prisma.TransactionClient,
   chargerId: string,
   startTime: Date,
   endTime: Date,
+  exceptId?: string,
 ) {
-  const existingReservation = await prisma.reservation.findFirst({
+  const conflict = await db.reservation.findFirst({
     where: {
-      // check if they have same charger and this reservation is already confirmed
+      ...(exceptId ? { id: { not: exceptId } } : {}),
       chargerId,
-      status: ReservationStatus.CONFIRMED,
-      // check overlapping time slot: if existing startTime < new endTime and existing endTime > new startTime
-      startTime: {
-        lt: endTime,
-      },
-      endTime: {
-        gt: startTime,
-      },
+      status: { not: ReservationStatus.CANCELLED },
+      startTime: { lt: endTime },
+      endTime: { gt: startTime },
     },
+    select: { id: true },
   });
 
-  // return true if such reservation exists
-  return Boolean(existingReservation);
+  return Boolean(conflict);
+}
+
+/** A failure here leaves a hold that expires on its own; it never fails the request. */
+async function removeHold(holdKey: string, value: string) {
+  // deletes only our own value, never a replacement
+  await compareAndDelete(holdKey, value).catch(() => {
+    console.error("Failed to remove a reservation hold; it expires on its own");
+  });
 }
 
 function assertOwnerOrAdmin(current: CurrentActor, ownerId: string) {
@@ -146,24 +152,23 @@ export async function getReservationById(actor: Actor, id: string) {
   return reservation;
 }
 
+function lockReservationRow(tx: Prisma.TransactionClient, id: string) {
+  return tx.$queryRaw`SELECT id FROM "Reservation" WHERE id = ${id} FOR UPDATE`;
+}
+
 /**
  * Runs a change to one reservation in a transaction that first locks its row. Everything `work`
  * reads afterwards, including the actor's role, is current as of the end of any wait for the lock.
+ * For changes that only free a slot: anything that takes one must lock the charger first.
  */
 function withReservationRow<T>(
   id: string,
   work: (tx: Prisma.TransactionClient) => Promise<T>,
 ) {
-  return prisma.$transaction(
-    async (tx) => {
-      // maxWait + timeout must stay below the charger lock's TTL
-      await tx.$executeRaw`SET LOCAL lock_timeout = '3s'`;
-      await tx.$executeRaw`SET LOCAL statement_timeout = '5s'`;
-      await tx.$queryRaw`SELECT id FROM "Reservation" WHERE id = ${id} FOR UPDATE`;
-      return work(tx);
-    },
-    { isolationLevel: "ReadCommitted", maxWait: 2000, timeout: 8000 },
-  );
+  return runLockingTransaction(async (tx) => {
+    await lockReservationRow(tx, id);
+    return work(tx);
+  });
 }
 
 /**
@@ -189,76 +194,65 @@ export async function updateReservation(actor: Actor, id: string, input: unknown
   }
   const chargerId = changes.chargerId ?? stored.chargerId;
 
-  return withChargerLock(chargerId, () =>
-    withReservationRow(id, async (tx) => {
-      assertAdmin(await loadActor(tx, actor));
+  return runLockingTransaction(async (tx) => {
+    // both the charger being left and the one being taken, then the reservation
+    await lockChargers(tx, [stored.chargerId, chargerId]);
+    await lockReservationRow(tx, id);
+    assertAdmin(await loadActor(tx, actor));
 
-      const current = await tx.reservation.findUnique({
-        where: { id },
-        include: { chargingSession: { select: { id: true } } },
-      });
-      if (!current) {
-        throw new ApiError(404, "Reservation not found");
-      }
-      if (current.status !== ReservationStatus.CONFIRMED) {
-        throw new ApiError(409, "Only confirmed reservations can be updated");
-      }
-      if (current.chargingSession) {
-        throw new ApiError(409, "A charging session already exists for this reservation");
-      }
-      // the lock must be for the charger we are about to write
-      if (changes.chargerId === undefined && current.chargerId !== chargerId) {
-        throw new ApiError(409, "Reservation changed during this request; try again");
-      }
+    const current = await tx.reservation.findUnique({
+      where: { id },
+      include: { chargingSession: { select: { id: true } } },
+    });
+    if (!current) {
+      throw new ApiError(404, "Reservation not found");
+    }
+    if (current.status !== ReservationStatus.CONFIRMED) {
+      throw new ApiError(409, "Only confirmed reservations can be updated");
+    }
+    if (current.chargingSession) {
+      throw new ApiError(409, "A charging session already exists for this reservation");
+    }
+    // it moved while we waited: we do not hold the lock of the charger it is on now
+    if (current.chargerId !== stored.chargerId) {
+      throw new ApiError(409, "Reservation changed during this request; try again");
+    }
 
-      const startTime = changes.startTime ?? current.startTime;
-      const endTime = changes.endTime ?? current.endTime;
-      if (endTime <= startTime) {
-        throw new ApiError(400, "endTime must be after startTime");
-      }
-      const startMoved = startTime.getTime() !== current.startTime.getTime();
-      if (startMoved && startTime.getTime() < Date.now()) {
-        throw new ApiError(400, "startTime cannot be moved into the past");
-      }
+    const startTime = changes.startTime ?? current.startTime;
+    const endTime = changes.endTime ?? current.endTime;
+    if (endTime <= startTime) {
+      throw new ApiError(400, "endTime must be after startTime");
+    }
+    const startMoved = startTime.getTime() !== current.startTime.getTime();
+    if (startMoved && startTime.getTime() < Date.now()) {
+      throw new ApiError(400, "startTime cannot be moved into the past");
+    }
 
-      const charger = await tx.charger.findUnique({
-        where: { id: chargerId },
-        select: { stationId: true, status: true },
-      });
-      if (!charger) {
-        throw new ApiError(404, "Charger not found");
-      }
-      if (chargerId !== current.chargerId && charger.status === ChargerStatus.OUT_OF_SERVICE) {
-        throw new ApiError(409, "Charger is out of service");
-      }
+    const charger = await tx.charger.findUnique({
+      where: { id: chargerId },
+      select: { stationId: true, status: true },
+    });
+    if (!charger) {
+      throw new ApiError(404, "Charger not found");
+    }
+    if (chargerId !== current.chargerId && charger.status === ChargerStatus.OUT_OF_SERVICE) {
+      throw new ApiError(409, "Charger is out of service");
+    }
 
-      // holds before reservations: a confirm removes its hold only after committing, so a hold
-      // missed here is visible to the query below
-      if (await hasOverlappingHold(chargerId, startTime, endTime)) {
-        throw new ApiError(409, "This charger time slot is currently being held");
-      }
-      const conflict = await tx.reservation.findFirst({
-        where: {
-          id: { not: id },
-          chargerId,
-          status: { not: ReservationStatus.CANCELLED },
-          startTime: { lt: endTime },
-          endTime: { gt: startTime },
-        },
-        select: { id: true },
-      });
-      if (conflict) {
-        throw new ApiError(409, "This charger time slot is already reserved");
-      }
+    if (await hasOverlappingHold(chargerId, startTime, endTime)) {
+      throw new ApiError(409, "This charger time slot is currently being held");
+    }
+    if (await hasReservationConflict(tx, chargerId, startTime, endTime, id)) {
+      throw new ApiError(409, "This charger time slot is already reserved");
+    }
 
-      // explicit allowlist: nothing else from the caller is ever written
-      return tx.reservation.update({
-        where: { id },
-        data: { startTime, endTime, chargerId, stationId: charger.stationId },
-        select: reservationSelect,
-      });
-    }),
-  );
+    // explicit allowlist: nothing else from the caller is ever written
+    return tx.reservation.update({
+      where: { id },
+      data: { startTime, endTime, chargerId, stationId: charger.stationId },
+      select: reservationSelect,
+    });
+  });
 }
 
 /**
@@ -372,7 +366,8 @@ async function retryDeadlockedInsert<T>(
   for (let attempt = 1; ; attempt++) {
     let deadlocked = false;
     try {
-      return await prisma.$transaction((tx) =>
+      // a new transaction each time, so `work` locks and revalidates again
+      return await runLockingTransaction((tx) =>
         work(tx, async (statement) => {
           try {
             return await statement;
@@ -401,7 +396,7 @@ export async function confirmReservation(actor: Actor, data: ReservationInput) {
   const holdKey = createHoldKey(data.chargerId, data.startTime, data.endTime);
 
   // check if we have a reservation hold first
-  const storedValue = await redis.get(holdKey);
+  const storedValue = await boundedRedis((client) => client.get(holdKey));
   if (!storedValue) {
     throw new ApiError(409, "Reservation hold expired or does not exist");
   }
@@ -417,29 +412,18 @@ export async function confirmReservation(actor: Actor, data: ReservationInput) {
     throw new ApiError(409, "Request does not match the reservation hold");
   }
 
-  // check if there exists a reservation that overlaps this time slot at this charger
   const reservation = await retryDeadlockedInsert(async (tx, insert) => {
+    await lockChargers(tx, [hold.chargerId]);
     await loadActor(tx, actor);
+    // While we hold the charger nobody can replace this hold, so it is enough to see here that
+    // it is still the one we checked: not expired, not replaced.
+    if ((await boundedRedis((client) => client.get(holdKey))) !== storedValue) {
+      throw new ApiError(409, "Reservation hold expired or does not exist");
+    }
     // the charger may have moved since the hold was created
     await assertChargerAtStation(tx, hold.chargerId, hold.stationId);
 
-    const existingReservation = await tx.reservation.findFirst({
-      where: {
-        chargerId: hold.chargerId,
-        status: {
-          not: ReservationStatus.CANCELLED,
-        },
-        startTime: {
-          lt: hold.endTime,
-        },
-        endTime: {
-          gt: hold.startTime,
-        },
-      },
-    });
-
-    // if there's already a reservation
-    if (existingReservation) {
+    if (await hasReservationConflict(tx, hold.chargerId, hold.startTime, hold.endTime)) {
       throw new ApiError(409, "This charger time slot is already reserved");
     }
 
@@ -459,11 +443,11 @@ export async function confirmReservation(actor: Actor, data: ReservationInput) {
     );
   });
 
-  // delete the Redis reservation hold, unless it has been replaced meanwhile
-  await compareAndDelete(holdKey, storedValue);
-
-  // notify the user that their reservation was confirmed
-  await notifyReservationConfirmed(reservation.userId, reservation.id);
+  // The reservation is committed: nothing below may report it as failed.
+  await removeHold(holdKey, storedValue);
+  await notifyReservationConfirmed(reservation.userId, reservation.id).catch(() => {
+    console.error("Failed to send a reservation confirmation notification");
+  });
 
   return reservation;
 }
@@ -480,6 +464,7 @@ export async function createReservationHold(actor: Actor, data: ReservationInput
   if (!(data.endTime > data.startTime)) {
     throw new ApiError(400, "endTime must be after startTime");
   }
+  // refuse before queueing on the charger; the check that counts is inside the transaction
   await assertChargerAtStation(prisma, data.chargerId, data.stationId);
 
   const hold = {
@@ -489,60 +474,44 @@ export async function createReservationHold(actor: Actor, data: ReservationInput
     startTime: data.startTime,
     endTime: data.endTime,
   };
-
-  // short distributed lock for this charger
-  const lockKey = `lock:${data.chargerId}`;
-
-  const lock = await redis.set(lockKey, "locked", {
-    EX: 5,
-    NX: true,
-  });
-
-  // if another request already holds the lock, stop request
-  if (!lock) {
-    throw new ApiError(409, "This charger is currently being checked");
-  }
+  // unique Redis key for this slot, and a value that is unique to this hold
+  const holdKey = createHoldKey(data.chargerId, data.startTime, data.endTime);
+  const value = JSON.stringify({ holdId: randomUUID(), ...hold });
+  let writeAttempted = false;
 
   try {
-    // check if there's a confirmed reservation conflict with this charger for this time slot
-    const hasConflict = await hasReservationConflict(
-      data.chargerId,
-      data.startTime,
-      data.endTime,
-    );
+    await runLockingTransaction(async (tx) => {
+      await lockChargers(tx, [data.chargerId]);
+      await loadActor(tx, actor);
+      await assertChargerAtStation(tx, data.chargerId, data.stationId);
 
-    if (hasConflict) {
-      throw new ApiError(409, "This charger time slot is already reserved");
-    }
+      if (await hasReservationConflict(tx, data.chargerId, data.startTime, data.endTime)) {
+        throw new ApiError(409, "This charger time slot is already reserved");
+      }
+      if (await hasOverlappingHold(data.chargerId, data.startTime, data.endTime)) {
+        throw new ApiError(409, "This charger time slot is currently being held");
+      }
 
-    // check if there's an overlapping temporary Redis hold
-    const hasHoldConflict = await hasOverlappingHold(
-      data.chargerId,
-      data.startTime,
-      data.endTime,
-    );
-
-    if (hasHoldConflict) {
-      throw new ApiError(409, "This charger time slot is currently being held");
-    }
-
-    // unique Redis key for this hold
-    const holdKey = createHoldKey(data.chargerId, data.startTime, data.endTime);
-
-    // store temporary hold for 5 minutes
-    await redis.set(holdKey, JSON.stringify({ holdId: randomUUID(), ...hold }), {
-      EX: 300,
-      NX: true,
+      // the charger lock makes the checks and this write exclusive
+      writeAttempted = true;
+      const stored = await boundedRedis((client) =>
+        client.set(holdKey, value, { EX: 300, NX: true }),
+      );
+      if (!stored) {
+        throw new ApiError(409, "This charger time slot is currently being held");
+      }
     });
-
-    // return reservation hold info
-    return {
-      holdKey,
-      expiresInSeconds: 300,
-      ...hold,
-    };
-  } finally {
-    // always release lock even if request fails
-    await redis.del(lockKey);
+  } catch (error) {
+    // A SET we stopped waiting for may still run. This is queued behind it on the same
+    // connection; if Redis is unreachable the stray hold lasts until its TTL.
+    if (writeAttempted) await removeHold(holdKey, value);
+    throw error;
   }
+
+  // return reservation hold info
+  return {
+    holdKey,
+    expiresInSeconds: 300,
+    ...hold,
+  };
 }
