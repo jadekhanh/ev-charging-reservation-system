@@ -129,7 +129,9 @@ Check-out records what is owed in the same transaction that completes the sessio
 - A charge is claimed first (a database-time lease), then sent to the provider outside any transaction, then recorded only by the worker still holding the claim. Every attempt of a payment uses the same idempotency key (`ev-pay:{paymentId}:g{generation}`) and the same amount and currency.
 - A definitive card decline leaves `FAILED`. Anything uncertain (timeout, network error, server error, in-progress request) is **not** a decline: it leaves `PENDING` with its claim held until the lease expires, after which `recoverPayment` replays the same key. A local timeout does not cancel what the provider may already be doing.
 - Stripe keeps idempotency keys for at least 24 hours, so a key is never replayed more than 23 hours after the first attempt. After that the provider is only searched; only exactly one matching successful charge (same payment, generation, amount, currency) marks it `PAID`. Anything else becomes `REQUIRES_REVIEW` with reason `PROVIDER_OUTCOME_UNKNOWN`, and never a new charge. Stripe search can lag, so "not found" proves nothing.
-- Payments written before this version (`PENDING`, `FAILED`, legacy rows with no snapshot) are never charged automatically. **Nothing calls recovery yet** (scheduling, admin retry/resolve and refunds are Steps 4c-4d), so uncertain payments stay `PENDING`: check with the payment provider before acting on any.
+- Payments written before keyed charging (`PENDING`, `FAILED`, legacy rows with no snapshot) are never charged or retried automatically.
+- A background job (`PAYMENT_RECOVERY_INTERVAL_SECONDS`, default 60; `PAYMENT_RECOVERY_BATCH_SIZE`, default 20, at most 100) retries payments left `PENDING` by an uncertain charge, with the same idempotency key. Retries back off (about 90s, then 2, 4, 8 minutes) and stop after 5 attempts per generation, when the payment moves to `REQUIRES_REVIEW` (`PROVIDER_OUTCOME_UNKNOWN`). Several instances may run it; claims keep them apart.
+- Administrators (`POST /api/billing/payments/:id/retry`, `POST .../resolve`, `GET .../events`): **retry** gives a definitively declined (`FAILED`) payment a new generation, so a new key, up to 5 generations. A payment whose outcome is unknown is never retried with a new key. **Resolve** `PAID` marks an unknown outcome paid only if the provider confirms that exact charge (payment, generation, amount, currency, succeeded). **Resolve** `PRICE` prices an unpriced payment from the usage it recorded (once; a zero price needs no provider), and `WAIVE` settles it at zero. There is no "not charged" resolution. Every action writes an audit event in the same transaction; events cannot be edited but can be deleted by anyone with table access, so they are not tamper-proof.
 - The mock provider replays by idempotency key from process memory. That proves in-process behaviour only, not idempotency across processes or restarts; the real guarantee is Stripe's.
 
 **Migrating existing data** (`20261215000000` and `20261215000100`):
@@ -148,7 +150,12 @@ If the second migration fails it is one transaction, so nothing from it remains 
 
 The second migration is one transaction; if it fails nothing from it remains (the enum value from the first stays, which is harmless). Fix the cause, run `npx prisma migrate resolve --rolled-back 20261216000100_add_payment_claims`, then deploy again.
 
-**Recovering a stuck payment (until Step 4c):** a `PENDING` payment with a `claimToken` was ambiguous or its worker died. Its claim expires after 90 seconds by the database clock, and `recoverPayment(paymentId)` (`billing.service.ts`) retries it with the same key, but nothing schedules that yet. Never create a new charge by hand for a payment whose outcome is unknown: look the intent up at the provider first. `REQUIRES_REVIEW` with `PROVIDER_OUTCOME_UNKNOWN` needs the same check, and nothing resolves it in code yet.
+**Migrating for payment recovery** (`20261217000000`):
+
+1. Run the read-only `scripts/preflight-payment-recovery.sql` with `psql`. It blocks nothing. It lists the keyed `PENDING` payments the recovery job will start retrying after deploy (same keys, at most 5 attempts), those older than 23 hours (they are only reconciled, never replayed), review counts, and declined payments admin retry will refuse.
+2. Run `npx prisma migrate deploy`, then start the new version. The migration is one transaction that adds a nullable column and the `PaymentEvent` table; no row is updated, so a failure leaves nothing behind. After fixing the cause run `npx prisma migrate resolve --rolled-back 20261217000000_add_payment_recovery` and deploy again.
+
+**Stuck payments:** a `PENDING` payment is retried by the recovery job. `REQUIRES_REVIEW` with `PROVIDER_OUTCOME_UNKNOWN` is not: look the charge up at the provider, then use `resolve` with `PAID` and its charge id. If it was never charged, nothing in this system can prove that; contact whoever owns the provider account rather than creating a charge by hand. Nobody is alerted when a payment reaches review.
 
 ### Validation, Middleware & API Infrastructure
 
@@ -301,7 +308,7 @@ The project includes a total of 59 automated API and integration tests using Jes
 - Concurrency tests for simultaneous booking attempts on the same charger/time slot
 - Availability tests for available chargers, available stations, nearby geo search, time-slot generation, overlapping reservations, Redis holds, connector/power-level filters, invalid query parameters, and unauthenticated requests
 - Charging session lifecycle tests: check-in, check-out, no-shows, ownership checks, and active-session cancellation blocking
-- Billing tests: pricing rule creation, cost estimation, payment on check-out, admin refunds, and payment claims, leases and idempotency (fake provider, fake Stripe client and the process-local mock only; no network)
+- Billing tests: pricing rule creation, cost estimation, payment on check-out, admin refunds, and payment claims, leases, idempotency, scheduled recovery and admin retry/resolve (fake provider, fake Stripe client and the process-local mock only; no network)
 - Notification tests: list, mark as read, ownership checks, and event-triggered notifications
 
 ## Tech Stack
@@ -335,6 +342,8 @@ PAYMENT_PROVIDER="mock"
 NO_SHOW_GRACE_MINUTES=15
 CHECK_IN_EARLY_MINUTES=15
 NO_SHOW_PROCESS_INTERVAL_MINUTES=5
+PAYMENT_RECOVERY_INTERVAL_SECONDS=60
+PAYMENT_RECOVERY_BATCH_SIZE=20
 
 # Optional Stripe integration
 # STRIPE_SECRET_KEY="sk_test_..."

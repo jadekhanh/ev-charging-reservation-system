@@ -223,6 +223,9 @@ model Payment {
     firstAttemptAt        DateTime?
     // 1 only for obligations created with keyed, claimable charging. Null = never claimable.
     chargeProtocol        Int?
+    // When recovery may next claim this payment (Step 4c). Null on a fresh obligation: it is
+    // then due shortly after snapshotAt. Judged by the database clock inside the claim.
+    nextAttemptAt         DateTime?
     stripePaymentIntentId String?         @unique
     stripeRefundId        String?
     paidAt                DateTime?
@@ -230,9 +233,40 @@ model Payment {
     createdAt             DateTime        @default(now())
     updatedAt             DateTime        @updatedAt
 
+    events                PaymentEvent[]
+
     @@index([userId])
     @@index([reservationId])
     @@index([status])
+    @@index([status, nextAttemptAt])
+}
+
+// What an administrator or the recovery job did to a payment, written in the same transaction as
+// the change. A trigger rejects UPDATE (migration SQL only); DELETE stays possible, so this is
+// an operational record, not a tamper-proof ledger.
+enum PaymentEventType {
+    RETRY
+    RESOLVE_PAID
+    PRICED
+    WAIVED
+    EXHAUSTED
+}
+
+model PaymentEvent {
+    id                String           @id @default(uuid())
+    paymentId         String
+    payment           Payment          @relation(fields: [paymentId], references: [id])
+    // null when the recovery job acted; no foreign key, so history outlives the user
+    actorId           String?
+    type              PaymentEventType
+    fromStatus        PaymentStatus
+    toStatus          PaymentStatus
+    generation        Int
+    providerReference String?
+    note              String?
+    createdAt         DateTime         @default(now())
+
+    @@index([paymentId, createdAt])
 }
 
 model Notification {

@@ -3,6 +3,7 @@
  */
 import { UserRole } from "@prisma/client";
 import { Request, Response } from "express";
+import { actorFrom } from "../../utils/actor";
 import { ApiError } from "../../utils/ApiError";
 import {
   createPricingRule,
@@ -10,10 +11,13 @@ import {
   estimateSessionCost,
   getAllPayments,
   getAllPricingRules,
+  getPaymentEvents,
   getPaymentById,
   getPaymentsByUserId,
   getPricingRuleById,
   refundPayment,
+  resolvePayment,
+  retryPayment,
   updatePricingRule,
 } from "./billing.service";
 
@@ -216,4 +220,47 @@ export async function refundPaymentController(req: Request, res: Response) {
     success: true,
     data: payment,
   });
+}
+
+/**
+ * Retry a declined payment with a new generation
+ * POST /api/billing/payments/:id/retry
+ */
+export async function retryPaymentController(req: Request, res: Response) {
+  const { id } = req.params;
+  if (typeof id !== "string") {
+    throw new ApiError(400, "Invalid payment id");
+  }
+
+  const payment = await retryPayment(id, actorFrom(req), req.body.note);
+
+  return res.status(200).json({ success: true, data: payment });
+}
+
+/**
+ * Resolve a payment that waits for a person
+ * POST /api/billing/payments/:id/resolve
+ */
+export async function resolvePaymentController(req: Request, res: Response) {
+  const { id } = req.params;
+  if (typeof id !== "string") {
+    throw new ApiError(400, "Invalid payment id");
+  }
+
+  const payment = await resolvePayment(id, actorFrom(req), req.body);
+
+  return res.status(200).json({ success: true, data: payment });
+}
+
+/**
+ * Audit trail of a payment
+ * GET /api/billing/payments/:id/events
+ */
+export async function getPaymentEventsController(req: Request, res: Response) {
+  const { id } = req.params;
+  if (typeof id !== "string") {
+    throw new ApiError(400, "Invalid payment id");
+  }
+
+  return res.status(200).json({ success: true, data: await getPaymentEvents(id) });
 }

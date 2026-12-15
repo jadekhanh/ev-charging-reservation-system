@@ -51,6 +51,7 @@ class FakeProvider implements PaymentProvider {
     this.reconciles.push(input);
     return this.reconcileResult;
   });
+  verifyCharge = jest.fn();
   refundPayment = jest.fn();
 }
 
@@ -116,8 +117,12 @@ async function ambiguous() {
 }
 
 const load = (id: string) => prisma.payment.findUniqueOrThrow({ where: { id } });
+// the lease has lapsed and the backoff is over: recovery may take the payment
 const expireClaim = (id: string) =>
-  prisma.payment.update({ where: { id }, data: { claimExpiresAt: new Date(Date.now() - 1000) } });
+  prisma.payment.update({
+    where: { id },
+    data: { claimExpiresAt: new Date(Date.now() - 1000), nextAttemptAt: new Date(Date.now() - 1000) },
+  });
 const ageFirstAttempt = (id: string, hours: number) =>
   prisma.payment.update({
     where: { id },
@@ -142,7 +147,10 @@ afterAll(async () => {
 describe("claims", () => {
   it("are won by exactly one of several concurrent workers", async () => {
     const s = await ambiguous();
-    await prisma.payment.update({ where: { id: s.id }, data: { claimToken: null, claimExpiresAt: null } });
+    await prisma.payment.update({
+      where: { id: s.id },
+      data: { claimToken: null, claimExpiresAt: null, nextAttemptAt: new Date(Date.now() - 1000) },
+    });
     const provider = new FakeProvider();
     const release = gate();
     provider.script.push(async () => {

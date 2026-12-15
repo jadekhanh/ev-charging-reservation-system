@@ -11,16 +11,21 @@ import {
   deletePricingRuleController,
   estimateSessionCostController,
   getMyPaymentsController,
+  getPaymentEventsController,
   getPaymentByIdController,
   getPaymentsController,
   getPricingRuleByIdController,
   getPricingRulesController,
   refundPaymentController,
+  resolvePaymentController,
+  retryPaymentController,
   updatePricingRuleController,
 } from "./billing.controller";
 import {
   createPricingRuleSchema,
   estimateSessionCostSchema,
+  resolvePaymentSchema,
+  retryPaymentSchema,
   updatePricingRuleSchema,
 } from "./billing.schema";
 
@@ -143,6 +148,44 @@ router.post(
   requireAuth,
   allowRole(UserRole.ADMIN),
   asyncHandler(refundPaymentController),
+);
+
+/**
+ * Retry a definitively declined payment: starts a new generation (new idempotency key)
+ * POST /api/billing/payments/:id/retry
+ * Only accessible to admins; the role is checked again inside the transaction
+ */
+router.post(
+  "/payments/:id/retry",
+  requireAuth,
+  allowRole(UserRole.ADMIN),
+  validateRequest(retryPaymentSchema),
+  asyncHandler(retryPaymentController),
+);
+
+/**
+ * Resolve a payment waiting for review: PAID (verified with the provider), PRICE or WAIVE
+ * POST /api/billing/payments/:id/resolve
+ * Only accessible to admins; the role is checked again inside the transaction
+ */
+router.post(
+  "/payments/:id/resolve",
+  requireAuth,
+  allowRole(UserRole.ADMIN),
+  validateRequest(resolvePaymentSchema),
+  asyncHandler(resolvePaymentController),
+);
+
+/**
+ * Audit trail of a payment
+ * GET /api/billing/payments/:id/events
+ * Only accessible to admins
+ */
+router.get(
+  "/payments/:id/events",
+  requireAuth,
+  allowRole(UserRole.ADMIN),
+  asyncHandler(getPaymentEventsController),
 );
 
 export default router;

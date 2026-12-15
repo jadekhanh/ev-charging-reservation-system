@@ -106,18 +106,18 @@ export function getSessionDurationMinutes(
 const MAX_AMOUNT_CENTS = 2_147_483_647;
 
 /**
- * Prices a finished session, or says why it cannot be priced. Never throws for missing data and
- * never guesses an amount. `kwhDelivered` is the stored value, so a later reading agrees.
+ * Prices usage that is already known: a duration and, if measured, the energy. Never throws for
+ * missing data and never guesses an amount. Used by priceSession and, later, to price a stored
+ * obligation again without touching the usage it recorded.
  */
-export function priceSession(input: {
+export function priceUsage(input: {
   rules: PricingRule[];
   stationId: string;
   powerLevel: PowerLevel;
-  startedAt: Date;
-  endedAt: Date;
+  durationMinutes: number;
   kwhDelivered?: number;
 }) {
-  const durationMinutes = getSessionDurationMinutes(input.startedAt, input.endedAt);
+  const { durationMinutes } = input;
   const rule = selectPricingRule(input.rules, input.stationId, input.powerLevel);
   const snapshot = {
     pricingRuleId: rule?.id ?? null,
@@ -147,4 +147,25 @@ export function priceSession(input: {
     return unpriced(PaymentReviewReason.AMOUNT_OUT_OF_RANGE);
   }
   return { ...snapshot, amountCents, reviewReason: null };
+}
+
+/**
+ * Prices a finished session, or says why it cannot be priced. Never throws for missing data and
+ * never guesses an amount. `kwhDelivered` is the stored value, so a later reading agrees.
+ */
+export function priceSession(input: {
+  rules: PricingRule[];
+  stationId: string;
+  powerLevel: PowerLevel;
+  startedAt: Date;
+  endedAt: Date;
+  kwhDelivered?: number;
+}) {
+  return priceUsage({
+    rules: input.rules,
+    stationId: input.stationId,
+    powerLevel: input.powerLevel,
+    durationMinutes: getSessionDurationMinutes(input.startedAt, input.endedAt),
+    kwhDelivered: input.kwhDelivered,
+  });
 }

@@ -65,8 +65,9 @@ describe("mock provider (process-local memory)", () => {
 function fakeClient(overrides: Partial<StripeChargeClient["paymentIntents"]> = {}) {
   const create = jest.fn();
   const search = jest.fn();
-  const client: StripeChargeClient = { paymentIntents: { create, search, ...overrides } };
-  return { client, create, search };
+  const retrieve = jest.fn();
+  const client: StripeChargeClient = { paymentIntents: { create, search, retrieve, ...overrides } };
+  return { client, create, search, retrieve };
 }
 const provider = (client: StripeChargeClient) =>
   new StripePaymentProvider("sk_test_synthetic_not_real", client);
@@ -193,5 +194,42 @@ describe("classification against the installed Stripe SDK error classes (offline
       (await classify(new E.StripeIdempotencyError(raw({ code: "idempotency_key_in_use" })))).status,
     ).toBe("UNKNOWN");
     expect((await classify(new E.StripeIdempotencyError(raw()))).status).toBe("CONFLICT");
+  });
+});
+
+describe("charge verification", () => {
+  const verifyInput = { paymentId: "pay-1", generation: 1, amountCents: 500, currency: "USD", paymentIntentId: "pi_synthetic_1" };
+  const verify = (found: StripePaymentIntent | Error) => {
+    const { client, retrieve } = fakeClient();
+    if (found instanceof Error) retrieve.mockRejectedValue(found);
+    else retrieve.mockResolvedValue(found);
+    return provider(client).verifyCharge(verifyInput);
+  };
+
+  it("verifies only the exact successful charge", async () => {
+    expect((await verify(intent())).status).toBe("VERIFIED");
+  });
+
+  it.each([
+    ["another amount", intent({ amount: 501 })],
+    ["another currency", intent({ currency: "eur" })],
+    ["a charge that did not succeed", intent({ status: "processing" })],
+    ["another payment", intent({ metadata: { paymentId: "pay-2", generation: "1" } })],
+    ["another generation", intent({ metadata: { paymentId: "pay-1", generation: "2" } })],
+    ["no metadata", intent({ metadata: null })],
+    ["another charge id", intent({ id: "pi_other" })],
+    ["a failed lookup", new Error("synthetic")],
+  ])("does not verify %s", async (_label, found) => {
+    expect((await verify(found)).status).toBe("UNVERIFIED");
+  });
+
+  it("the mock verifies only charges it made, for the same parameters", async () => {
+    const mock = new MockPaymentProvider();
+    const paid = (await mock.chargePayment(input)) as { stripePaymentIntentId: string };
+    const ok = { ...verifyInput, paymentIntentId: paid.stripePaymentIntentId };
+    expect((await mock.verifyCharge(ok)).status).toBe("VERIFIED");
+    expect((await mock.verifyCharge({ ...ok, amountCents: 501 })).status).toBe("UNVERIFIED");
+    expect((await mock.verifyCharge({ ...ok, paymentIntentId: "mock_pi_other" })).status).toBe("UNVERIFIED");
+    expect((await new MockPaymentProvider().verifyCharge(ok)).status).toBe("UNVERIFIED"); // process-local
   });
 });

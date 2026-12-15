@@ -5,6 +5,7 @@ import app from "./app";
 import { env } from "./config/env";
 import { connectRedis } from "./config/redis";
 import { startNoShowScheduler } from "./jobs/noShowScheduler";
+import { startPaymentRecoveryScheduler } from "./jobs/paymentRecoveryScheduler";
 
 // load PORT
 const PORT = env.PORT;
@@ -19,6 +20,9 @@ async function startServer() {
 
     // start background no-show processing
     startNoShowScheduler();
+
+    // start background retries of payments with an uncertain charge outcome
+    startPaymentRecoveryScheduler();
 
     // Express app starts listening to PORT
     app.listen(PORT, () => {

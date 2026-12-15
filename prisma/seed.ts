@@ -34,6 +34,7 @@ async function main() {
 async function seed(prisma: PrismaClient) {
   // clearing database before starting seeding
   await prisma.notification.deleteMany();
+  await prisma.paymentEvent.deleteMany();
   await prisma.payment.deleteMany();
   await prisma.chargingSession.deleteMany();
   await prisma.pricingRule.deleteMany();

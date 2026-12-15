@@ -40,3 +40,29 @@ export const estimateSessionCostSchema = z.object({
   durationMinutes: z.coerce.number().int().positive(),
   kwhDelivered: z.coerce.number().positive().optional(),
 });
+
+const adminNote = z.string().trim().min(1).max(500);
+
+/**
+ * Schema for retrying a declined payment. Only an optional note.
+ */
+export const retryPaymentSchema = z.strictObject({
+  note: adminNote.optional(),
+});
+
+/**
+ * Schema for resolving a payment that waits for a person. There is deliberately no "not
+ * charged" outcome.
+ * - PAID: an unknown provider outcome, with the provider's charge id (verified before use)
+ * - PRICE: price an unpriced payment from the usage it recorded
+ * - WAIVE: settle an unpriced payment at zero
+ */
+export const resolvePaymentSchema = z.discriminatedUnion("outcome", [
+  z.strictObject({
+    outcome: z.literal("PAID"),
+    providerReference: z.string().trim().min(1).max(255),
+    note: adminNote,
+  }),
+  z.strictObject({ outcome: z.literal("PRICE"), note: adminNote.optional() }),
+  z.strictObject({ outcome: z.literal("WAIVE"), note: adminNote }),
+]);

@@ -51,6 +51,22 @@ export type ReconcileResult =
   | { status: "UNRESOLVED"; reason: string };
 
 /**
+ * What an administrator's claim about a charge must match before a payment is marked PAID.
+ */
+export type VerifyChargeInput = {
+  paymentId: string;
+  generation: number;
+  amountCents: number;
+  currency: string;
+  paymentIntentId: string;
+};
+
+/** VERIFIED only for a succeeded charge of exactly this payment, generation, amount and currency. */
+export type VerifyChargeResult =
+  | { status: "VERIFIED" }
+  | { status: "UNVERIFIED"; reason: string };
+
+/**
  * Input data for refunding a payment
  * Does not need userEmail because refund response only needs intent id and amount
  */
@@ -75,6 +91,7 @@ export type RefundPaymentResult = {
 export interface PaymentProvider {
   chargePayment(input: ChargePaymentInput): Promise<ChargePaymentResult>;
   reconcileCharge(input: ReconcileInput): Promise<ReconcileResult>;
+  verifyCharge(input: VerifyChargeInput): Promise<VerifyChargeResult>;
   refundPayment(input: RefundPaymentInput): Promise<RefundPaymentResult>;
 }
 
@@ -118,6 +135,26 @@ export class MockPaymentProvider implements PaymentProvider {
     return { status: "UNRESOLVED", reason: "Mock provider has no record of this charge" };
   }
 
+  // Only a charge this instance made itself can be verified (process-local memory).
+  async verifyCharge(input: VerifyChargeInput): Promise<VerifyChargeResult> {
+    const fingerprint = JSON.stringify([
+      input.paymentId,
+      input.amountCents,
+      input.currency.toLowerCase(),
+      input.generation,
+    ]);
+    for (const known of this.charges.values()) {
+      if (
+        known.fingerprint === fingerprint &&
+        known.result.status === "PAID" &&
+        known.result.stripePaymentIntentId === input.paymentIntentId
+      ) {
+        return { status: "VERIFIED" };
+      }
+    }
+    return { status: "UNVERIFIED", reason: "Mock provider has no such charge" };
+  }
+
   async refundPayment(
     _input: RefundPaymentInput,
   ): Promise<RefundPaymentResult> {
@@ -145,6 +182,7 @@ export interface StripeChargeClient {
       params: Record<string, unknown>,
       options: { idempotencyKey: string; timeout: number; maxNetworkRetries: number },
     ): Promise<StripePaymentIntent>;
+    retrieve(id: string): Promise<StripePaymentIntent>;
     search(params: {
       query: string;
       limit: number;
@@ -262,6 +300,28 @@ export class StripePaymentProvider implements PaymentProvider {
       return { status: "UNRESOLVED", reason: "Found charge does not match the payment" };
     }
     return { status: "PAID", stripePaymentIntentId: pi.id };
+  }
+
+  // Fetches one intent by id and checks it is this payment's successful charge, whatever the
+  // caller claims. A failed lookup is UNVERIFIED, never an assumption.
+  async verifyCharge(input: VerifyChargeInput): Promise<VerifyChargeResult> {
+    let pi: StripePaymentIntent;
+    try {
+      pi = await this.charges.paymentIntents.retrieve(input.paymentIntentId);
+    } catch {
+      return { status: "UNVERIFIED", reason: "Provider lookup failed" };
+    }
+    if (
+      pi.id !== input.paymentIntentId ||
+      pi.metadata?.paymentId !== input.paymentId ||
+      pi.metadata?.generation !== String(input.generation) ||
+      pi.status !== "succeeded" ||
+      pi.amount !== input.amountCents ||
+      pi.currency?.toLowerCase() !== input.currency.toLowerCase()
+    ) {
+      return { status: "UNVERIFIED", reason: "Charge does not match the payment" };
+    }
+    return { status: "VERIFIED" };
   }
 
   // Refunds a payment and returns the refund result

@@ -21,6 +21,7 @@ export async function resetState({ redis: flushRedis = true } = {}) {
     await redis.flushDb();
   }
   await prisma.notification.deleteMany();
+  await prisma.paymentEvent.deleteMany();
   await prisma.payment.deleteMany();
   await prisma.chargingSession.deleteMany();
   await prisma.pricingRule.deleteMany();
