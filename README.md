@@ -126,7 +126,11 @@ Check-out records what is owed in the same transaction that completes the sessio
 - The most specific rule wins (station and power, station, power, global); among equals, the newest.
 - A session that cannot be priced is stored as `REQUIRES_REVIEW` with a reason (`NO_PRICING_RULE`, `MISSING_ENERGY`, `AMOUNT_OUT_OF_RANGE`) and no amount. Check-out returns 200 and the charger is freed.
 - A zero rate, or zero kWh, costs 0: recorded as `PAID` without contacting the provider, and not refundable.
-- A charge that fails leaves `FAILED`; one with no recorded outcome leaves `PENDING`. **Neither is retried yet.** Check with the payment provider before acting on either.
+- A charge is claimed first (a database-time lease), then sent to the provider outside any transaction, then recorded only by the worker still holding the claim. Every attempt of a payment uses the same idempotency key (`ev-pay:{paymentId}:g{generation}`) and the same amount and currency.
+- A definitive card decline leaves `FAILED`. Anything uncertain (timeout, network error, server error, in-progress request) is **not** a decline: it leaves `PENDING` with its claim held until the lease expires, after which `recoverPayment` replays the same key. A local timeout does not cancel what the provider may already be doing.
+- Stripe keeps idempotency keys for at least 24 hours, so a key is never replayed more than 23 hours after the first attempt. After that the provider is only searched; only exactly one matching successful charge (same payment, generation, amount, currency) marks it `PAID`. Anything else becomes `REQUIRES_REVIEW` with reason `PROVIDER_OUTCOME_UNKNOWN`, and never a new charge. Stripe search can lag, so "not found" proves nothing.
+- Payments written before this version (`PENDING`, `FAILED`, legacy rows with no snapshot) are never charged automatically. **Nothing calls recovery yet** (scheduling, admin retry/resolve and refunds are Steps 4c-4d), so uncertain payments stay `PENDING`: check with the payment provider before acting on any.
+- The mock provider replays by idempotency key from process memory. That proves in-process behaviour only, not idempotency across processes or restarts; the real guarantee is Stripe's.
 
 **Migrating existing data** (`20261215000000` and `20261215000100`):
 
@@ -135,6 +139,16 @@ Check-out records what is owed in the same transaction that completes the sessio
 3. Run `npx prisma migrate deploy`, then start the new version.
 
 If the second migration fails it is one transaction, so nothing from it remains (the enum value from the first stays, which is harmless). Fix the cause, run `npx prisma migrate resolve --rolled-back 20261215000100_add_payment_obligation_snapshot`, then deploy again.
+
+**Migrating for payment claims** (`20261216000000` and `20261216000100`):
+
+1. Stop the application, so no old instance charges without keys while the new one runs.
+2. Run the read-only `scripts/preflight-payment-claims.sql` with `psql`. It blocks nothing; it lists `PENDING` and `FAILED` payments written before keyed charging. A charge may already have reached the provider without a key for any of them: check the provider (by payment id in the intent metadata, or the amount and time) before any manual action.
+3. Run `npx prisma migrate deploy`, then start the new version. Existing rows get a null `chargeProtocol` and are never claimed.
+
+The second migration is one transaction; if it fails nothing from it remains (the enum value from the first stays, which is harmless). Fix the cause, run `npx prisma migrate resolve --rolled-back 20261216000100_add_payment_claims`, then deploy again.
+
+**Recovering a stuck payment (until Step 4c):** a `PENDING` payment with a `claimToken` was ambiguous or its worker died. Its claim expires after 90 seconds by the database clock, and `recoverPayment(paymentId)` (`billing.service.ts`) retries it with the same key, but nothing schedules that yet. Never create a new charge by hand for a payment whose outcome is unknown: look the intent up at the provider first. `REQUIRES_REVIEW` with `PROVIDER_OUTCOME_UNKNOWN` needs the same check, and nothing resolves it in code yet.
 
 ### Validation, Middleware & API Infrastructure
 
@@ -255,7 +269,7 @@ Each payment has the following fields:
 - reservation id
 - amount in cents
 - currency
-- status: PENDING, PAID, FAILED, or REFUNDED
+- status: PENDING, PAID, FAILED, REFUNDED, or REQUIRES_REVIEW
 - Stripe payment intent id (optional)
 - Stripe refund id (optional)
 
@@ -287,7 +301,7 @@ The project includes a total of 59 automated API and integration tests using Jes
 - Concurrency tests for simultaneous booking attempts on the same charger/time slot
 - Availability tests for available chargers, available stations, nearby geo search, time-slot generation, overlapping reservations, Redis holds, connector/power-level filters, invalid query parameters, and unauthenticated requests
 - Charging session lifecycle tests: check-in, check-out, no-shows, ownership checks, and active-session cancellation blocking
-- Billing tests: pricing rule creation, cost estimation, payment on check-out, and admin refunds
+- Billing tests: pricing rule creation, cost estimation, payment on check-out, admin refunds, and payment claims, leases and idempotency (fake provider, fake Stripe client and the process-local mock only; no network)
 - Notification tests: list, mark as read, ownership checks, and event-triggered notifications
 
 ## Tech Stack

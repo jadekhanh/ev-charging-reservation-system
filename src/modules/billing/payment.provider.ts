@@ -3,25 +3,52 @@ import Stripe from "stripe";
 import { env } from "../../config/env";
 
 /**
- * Input data for charging a payment
- * Needs userEmail because Stripe requires it for payment intent metadata
+ * Input data for charging a payment. Everything but userEmail is part of the idempotency
+ * fingerprint, and all of it comes from the immutable payment snapshot.
  */
 export type ChargePaymentInput = {
   paymentId: string;
   amountCents: number;
   currency: string;
   userEmail: string;
+  // stable per payment and generation: the same key is sent on every replay
+  idempotencyKey: string;
+  generation: number;
 };
 
 /**
- * Result of charging a payment
- * Does not need userEmail because charge response only needs to say if it is successful or not
+ * Result of one charge request.
+ * - PAID: the provider confirms the money was taken.
+ * - DECLINED: the provider definitively refused; nothing was charged.
+ * - UNKNOWN: no trustworthy answer (timeout, network, 5xx, in progress). The remote operation may
+ *   still complete, so this is never a decline.
+ * - CONFLICT: the key was already used with different parameters. Never retried automatically.
  */
-export type ChargePaymentResult = {
-  status: "PAID" | "FAILED";
-  stripePaymentIntentId?: string;
-  failureReason?: string;
+export type ChargePaymentResult =
+  | { status: "PAID"; stripePaymentIntentId: string }
+  | { status: "DECLINED"; stripePaymentIntentId?: string; failureReason?: string }
+  | { status: "UNKNOWN"; failureReason?: string }
+  | { status: "CONFLICT"; failureReason?: string };
+
+/**
+ * What reconciliation must match before a charge counts as paid
+ */
+export type ReconcileInput = {
+  paymentId: string;
+  generation: number;
+  amountCents: number;
+  currency: string;
+  idempotencyKey: string;
 };
+
+/**
+ * Result of looking for a charge whose outcome is unknown. Only a single, fully matching,
+ * successful charge is PAID. Anything else (none found, several, a mismatch, not succeeded,
+ * search unavailable) is UNRESOLVED and needs a person: it must never lead to a new charge.
+ */
+export type ReconcileResult =
+  | { status: "PAID"; stripePaymentIntentId: string }
+  | { status: "UNRESOLVED"; reason: string };
 
 /**
  * Input data for refunding a payment
@@ -47,22 +74,48 @@ export type RefundPaymentResult = {
  */
 export interface PaymentProvider {
   chargePayment(input: ChargePaymentInput): Promise<ChargePaymentResult>;
+  reconcileCharge(input: ReconcileInput): Promise<ReconcileResult>;
   refundPayment(input: RefundPaymentInput): Promise<RefundPaymentResult>;
 }
 
 /**
- * Mock payment provider for testing:
- * If charge payment, returns status "PAID" and a mock payment intent id
- * If refund payment, returns status "REFUNDED" and a mock refund id
+ * Mock payment provider for testing and local development.
+ * Charges replay by idempotency key like Stripe's: the same key and parameters return the stored
+ * result, the same key with other parameters is a CONFLICT. LIMITATION: the memory is per
+ * process and is lost on restart, so it proves nothing about idempotency across processes or
+ * restarts; real cross-process behaviour is the provider's, not the mock's.
+ * Refunds return "REFUNDED" and a mock refund id.
  */
-class MockPaymentProvider implements PaymentProvider {
-  async chargePayment(
-    _input: ChargePaymentInput,
-  ): Promise<ChargePaymentResult> {
-    return {
+export class MockPaymentProvider implements PaymentProvider {
+  private charges = new Map<string, { fingerprint: string; result: ChargePaymentResult }>();
+
+  async chargePayment(input: ChargePaymentInput): Promise<ChargePaymentResult> {
+    const fingerprint = JSON.stringify([
+      input.paymentId,
+      input.amountCents,
+      input.currency.toLowerCase(),
+      input.generation,
+    ]);
+    const known = this.charges.get(input.idempotencyKey);
+    if (known) {
+      return known.fingerprint === fingerprint
+        ? known.result
+        : { status: "CONFLICT", failureReason: "Idempotency key reused with different parameters" };
+    }
+    const result: ChargePaymentResult = {
       status: "PAID",
       stripePaymentIntentId: `mock_pi_${randomUUID()}`,
     };
+    this.charges.set(input.idempotencyKey, { fingerprint, result });
+    return result;
+  }
+
+  async reconcileCharge(input: ReconcileInput): Promise<ReconcileResult> {
+    const known = this.charges.get(input.idempotencyKey);
+    if (known?.result.status === "PAID") {
+      return { status: "PAID", stripePaymentIntentId: known.result.stripePaymentIntentId };
+    }
+    return { status: "UNRESOLVED", reason: "Mock provider has no record of this charge" };
   }
 
   async refundPayment(
@@ -76,57 +129,139 @@ class MockPaymentProvider implements PaymentProvider {
 }
 
 /**
+ * The part of the Stripe client used for charging, so tests can supply a fake. Nothing here
+ * reaches the network unless the real client is injected.
+ */
+export type StripePaymentIntent = {
+  id: string;
+  status: string;
+  amount?: number;
+  currency?: string;
+  metadata?: Record<string, string> | null;
+};
+export interface StripeChargeClient {
+  paymentIntents: {
+    create(
+      params: Record<string, unknown>,
+      options: { idempotencyKey: string; timeout: number; maxNetworkRetries: number },
+    ): Promise<StripePaymentIntent>;
+    search(params: {
+      query: string;
+      limit: number;
+    }): Promise<{ data: StripePaymentIntent[]; has_more: boolean }>;
+  };
+}
+
+// Local request timeout. It does not cancel anything Stripe already received.
+const STRIPE_REQUEST_TIMEOUT_MS = 20_000;
+
+type StripeErrorShape = {
+  type?: string;
+  code?: string;
+  payment_intent?: { id?: string };
+  message?: string;
+};
+
+/**
  * Stripe payment provider extends the PaymentProvider interface
  */
-class StripePaymentProvider implements PaymentProvider {
+export class StripePaymentProvider implements PaymentProvider {
   // stripe object used to interact with Stripe API
   private stripe: Stripe;
+  // narrower view of the same object (or a fake) for charging and reconciling
+  private charges: StripeChargeClient;
 
-  // constructor takes the Stripe secret key and creates a new Stripe object
-  constructor(secretKey: string) {
+  // takes the Stripe secret key, or a fake client for tests
+  constructor(secretKey: string, charges?: StripeChargeClient) {
     this.stripe = new Stripe(secretKey);
+    this.charges = charges ?? (this.stripe as unknown as StripeChargeClient);
   }
 
-  // Creates a new payment intent and returns the payment result
-  // intent = record of a payment which includes the amount, currency, status, payment method, and metadata
+  // Creates a payment intent with a stable idempotency key. Only a card decline or a clearly
+  // unpayable intent is a decline; every other failure is UNKNOWN, because Stripe may have
+  // processed a request whose response never arrived.
   async chargePayment(input: ChargePaymentInput): Promise<ChargePaymentResult> {
     try {
-      // create a new payment intent
-      const paymentIntent = await this.stripe.paymentIntents.create({
-        amount: input.amountCents,
-        currency: input.currency.toLowerCase(),
-        confirm: true,
-        automatic_payment_methods: {
-          enabled: true,
-          allow_redirects: "never", // do not allow redirects to external pages
+      const paymentIntent = await this.charges.paymentIntents.create(
+        {
+          amount: input.amountCents,
+          currency: input.currency.toLowerCase(),
+          confirm: true,
+          automatic_payment_methods: {
+            enabled: true,
+            allow_redirects: "never", // do not allow redirects to external pages
+          },
+          // identity for reconciliation; the email is deliberately not sent
+          metadata: {
+            paymentId: input.paymentId,
+            generation: String(input.generation),
+          },
         },
-        metadata: {
-          paymentId: input.paymentId,
-          userEmail: input.userEmail,
+        {
+          idempotencyKey: input.idempotencyKey,
+          timeout: STRIPE_REQUEST_TIMEOUT_MS,
+          maxNetworkRetries: 0,
         },
-      });
+      );
 
-      // if the payment intent is successful, return the result
       if (paymentIntent.status === "succeeded") {
+        return { status: "PAID", stripePaymentIntentId: paymentIntent.id };
+      }
+      if (
+        paymentIntent.status === "requires_payment_method" ||
+        paymentIntent.status === "canceled"
+      ) {
         return {
-          status: "PAID",
+          status: "DECLINED",
           stripePaymentIntentId: paymentIntent.id,
+          failureReason: `Payment intent status: ${paymentIntent.status}`,
         };
       }
-
-      // if the payment intent is not successful, return the result
+      // processing, requires_action, ...: not settled, not refused
       return {
-        status: "FAILED",
-        stripePaymentIntentId: paymentIntent.id,
+        status: "UNKNOWN",
         failureReason: `Payment intent status: ${paymentIntent.status}`,
       };
     } catch (error) {
-      return {
-        status: "FAILED",
-        failureReason:
-          error instanceof Error ? error.message : "Stripe charge failed",
-      };
+      return classifyStripeError(error);
     }
+  }
+
+  // Looks for the charge of one payment and generation. PAID only for exactly one result whose
+  // identity, amount, currency and status all match. Search is eventually consistent: finding
+  // nothing proves nothing.
+  async reconcileCharge(input: ReconcileInput): Promise<ReconcileResult> {
+    let found: { data: StripePaymentIntent[]; has_more: boolean };
+    try {
+      found = await this.charges.paymentIntents.search({
+        query: `metadata['paymentId']:'${input.paymentId}' AND metadata['generation']:'${input.generation}'`,
+        limit: 10,
+      });
+    } catch {
+      return { status: "UNRESOLVED", reason: "Provider search failed" };
+    }
+
+    // a result must be this payment and generation, whatever the query returned
+    const matching = found.data.filter(
+      (pi) =>
+        pi.metadata?.paymentId === input.paymentId &&
+        pi.metadata?.generation === String(input.generation),
+    );
+    if (found.has_more || matching.length !== found.data.length || matching.length > 1) {
+      return { status: "UNRESOLVED", reason: "Ambiguous provider search results" };
+    }
+    if (matching.length === 0) {
+      return { status: "UNRESOLVED", reason: "No charge found (search may lag)" };
+    }
+    const [pi] = matching;
+    if (
+      pi.status !== "succeeded" ||
+      pi.amount !== input.amountCents ||
+      pi.currency?.toLowerCase() !== input.currency.toLowerCase()
+    ) {
+      return { status: "UNRESOLVED", reason: "Found charge does not match the payment" };
+    }
+    return { status: "PAID", stripePaymentIntentId: pi.id };
   }
 
   // Refunds a payment and returns the refund result
@@ -167,6 +302,23 @@ class StripePaymentProvider implements PaymentProvider {
       };
     }
   }
+}
+
+// Maps a Stripe error to a charge result. Only a card error is a definitive decline.
+function classifyStripeError(error: unknown): ChargePaymentResult {
+  const e = (error ?? {}) as StripeErrorShape;
+  const reason = typeof e.message === "string" ? e.message : "Stripe charge failed";
+  if (e.type === "StripeCardError") {
+    return { status: "DECLINED", stripePaymentIntentId: e.payment_intent?.id, failureReason: reason };
+  }
+  if (e.type === "StripeIdempotencyError") {
+    // a concurrent request with the same key is still running: its outcome is not known yet
+    return e.code === "idempotency_key_in_use"
+      ? { status: "UNKNOWN", failureReason: reason }
+      : { status: "CONFLICT", failureReason: reason };
+  }
+  // connection, timeout, rate limit, 5xx, and also rejected requests: not proof of no charge
+  return { status: "UNKNOWN", failureReason: reason };
 }
 
 // Creates a new payment provider based on the environment configuration

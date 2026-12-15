@@ -186,7 +186,7 @@ describe("the obligation", () => {
 
   it("records a declined charge", async () => {
     const s = await charging();
-    jest.spyOn(paymentProvider, "chargePayment").mockResolvedValue({ status: "FAILED" });
+    jest.spyOn(paymentProvider, "chargePayment").mockResolvedValue({ status: "DECLINED" });
 
     expect((await s.checkOut()).payment.status).toBe(PaymentStatus.FAILED);
     await expectReleased(s);
