@@ -11,6 +11,7 @@ import {
   PowerLevel,
   ReservationStatus,
   SessionStatus,
+  UserRole,
 } from "@prisma/client";
 import prisma from "../src/config/prisma";
 import { refundPayment } from "../src/modules/billing/billing.service";
@@ -89,6 +90,15 @@ const legacyPayment = (s: Charging, status: PaymentStatus = PaymentStatus.PENDIN
       status,
     },
   });
+
+/** An administrator, as the refund workflow requires. */
+const admin = async () => ({
+  id: (
+    await prisma.user.create({
+      data: { email: `admin-${crypto.randomUUID()}@test.com`, passwordHash: "unused", role: UserRole.ADMIN },
+    })
+  ).id,
+});
 
 beforeEach(async () => {
   await resetState();
@@ -211,7 +221,7 @@ describe("sessions that cannot be priced", () => {
     });
     expect(charge).not.toHaveBeenCalled();
     await expectReleased(s);
-    await expect(refundPayment(payment.id)).rejects.toMatchObject({ statusCode: 409 });
+    await expect(refundPayment(payment.id, await admin())).rejects.toMatchObject({ statusCode: 409 });
   });
 });
 
@@ -224,7 +234,7 @@ describe("zero cost", () => {
 
     expect(payment).toMatchObject({ status: PaymentStatus.PAID, amountCents: 0 });
     expect(charge).not.toHaveBeenCalled();
-    await expect(refundPayment(payment.id)).rejects.toMatchObject({ statusCode: 409 });
+    await expect(refundPayment(payment.id, await admin())).rejects.toMatchObject({ statusCode: 409 });
   });
 });
 
@@ -274,18 +284,37 @@ describe("snapshots", () => {
     expect(await prisma.payment.findUniqueOrThrow({ where })).toEqual(before);
   });
 
-  it("allow status and provider fields to move on", async () => {
+  it("let provider fields move on while unsettled, and freeze them once refunded", async () => {
     const s = await charging();
     const { payment } = await s.checkOut();
 
-    expect((await refundPayment(payment.id)).status).toBe(PaymentStatus.REFUNDED);
+    expect((await refundPayment(payment.id, await admin())).status).toBe(PaymentStatus.REFUNDED);
+
+    // Step 4d: this test used to move the REFUNDED payment back to FAILED and clear its refund
+    // reference. That erased the evidence of money that moved, so a refunded payment is now final
+    // and neither its status nor its charge or refund references can change.
+    for (const data of [
+      { status: PaymentStatus.FAILED },
+      { stripeRefundId: null },
+      { stripePaymentIntentId: null },
+      { refundedAt: null },
+    ]) {
+      await expect(prisma.payment.update({ where: { id: payment.id }, data })).rejects.toThrow();
+    }
+    // writing a priced column back unchanged is still not a change
+    await expect(
+      prisma.payment.update({ where: { id: payment.id }, data: { amountCents: 30 } }),
+    ).resolves.toMatchObject({ status: PaymentStatus.REFUNDED });
+
+    // an unsettled payment's provider fields still move on
+    const other = await charging();
+    const pending = await legacyPayment(other);
     await expect(
       prisma.payment.update({
-        where: { id: payment.id },
-        // writing a priced column back unchanged is not a change
-        data: { status: PaymentStatus.FAILED, amountCents: 30, stripeRefundId: null },
+        where: { id: pending.id },
+        data: { status: PaymentStatus.PAID, stripePaymentIntentId: "pi_synthetic" },
       }),
-    ).resolves.toMatchObject({ status: PaymentStatus.FAILED });
+    ).resolves.toMatchObject({ status: PaymentStatus.PAID });
   });
 
   it("lets an unpriced obligation be priced once", async () => {
@@ -337,11 +366,18 @@ describe("rows written before obligations", () => {
     await expectReleased(s);
   });
 
-  it("can still be refunded once paid", async () => {
+  it("are refused by the refund workflow and left untouched", async () => {
+    // Step 4d: this used to expect a legacy PAID row to be refundable. A refund needs the keyed
+    // charging record to be safe, so these rows must be refunded by hand at the provider.
     const s = await charging();
     const before = await legacyPayment(s, PaymentStatus.PAID);
+    const refund = jest.spyOn(paymentProvider, "refundPayment");
 
-    expect((await refundPayment(before.id)).status).toBe(PaymentStatus.REFUNDED);
+    await expect(refundPayment(before.id, await admin())).rejects.toMatchObject({ statusCode: 409 });
+
+    expect(refund).not.toHaveBeenCalled();
+    expect(await prisma.payment.findUniqueOrThrow({ where: { id: before.id } })).toEqual(before);
+    expect(await prisma.paymentEvent.count()).toBe(0);
   });
 
   it("are listed by the preflight, as are unbilled sessions", async () => {

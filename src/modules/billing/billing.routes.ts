@@ -24,6 +24,7 @@ import {
 import {
   createPricingRuleSchema,
   estimateSessionCostSchema,
+  refundPaymentSchema,
   resolvePaymentSchema,
   retryPaymentSchema,
   updatePricingRuleSchema,
@@ -139,14 +140,15 @@ router.get(
 );
 
 /**
- * Refund a payment by its id
+ * Request a full refund of a payment by its id
  * POST /api/billing/payments/:id/refund
- * Only accessible to admins
+ * Only accessible to admins; the role is checked again inside the transaction
  */
 router.post(
   "/payments/:id/refund",
   requireAuth,
   allowRole(UserRole.ADMIN),
+  validateRequest(refundPaymentSchema),
   asyncHandler(refundPaymentController),
 );
 
@@ -164,7 +166,8 @@ router.post(
 );
 
 /**
- * Resolve a payment waiting for review: PAID (verified with the provider), PRICE or WAIVE
+ * Resolve a payment waiting for review: PAID (verified with the provider), PRICE or WAIVE for
+ * charges; REFUNDED (verified with the provider) for an unknown refund outcome
  * POST /api/billing/payments/:id/resolve
  * Only accessible to admins; the role is checked again inside the transaction
  */

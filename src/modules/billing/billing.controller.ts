@@ -1,7 +1,7 @@
 /**
  * Billing controller handles HTTP requests/responses for billing routes
  */
-import { UserRole } from "@prisma/client";
+import { PaymentStatus, UserRole } from "@prisma/client";
 import { Request, Response } from "express";
 import { actorFrom } from "../../utils/actor";
 import { ApiError } from "../../utils/ApiError";
@@ -203,8 +203,10 @@ export async function getPaymentByIdController(req: Request, res: Response) {
 }
 
 /**
- * Refund a payment by its id
+ * Request a full refund of a payment by its id
  * POST /api/billing/payments/:id/refund
+ * 200 when refunded, 202 while the provider's outcome is still uncertain (REFUND_PENDING),
+ * 409 when ineligible, rejected by the provider, or waiting for review
  */
 export async function refundPaymentController(req: Request, res: Response) {
   // check if payment id is valid
@@ -213,10 +215,10 @@ export async function refundPaymentController(req: Request, res: Response) {
     throw new ApiError(400, "Invalid payment id");
   }
 
-  // refund a payment
-  const payment = await refundPayment(id);
+  // request a full refund; no body is fine, and a refund still being settled is 202
+  const payment = await refundPayment(id, actorFrom(req), req.body?.note);
 
-  return res.status(200).json({
+  return res.status(payment.status === PaymentStatus.REFUNDED ? 200 : 202).json({
     success: true,
     data: payment,
   });

@@ -19,7 +19,12 @@ import {
   notifyPaymentPaid,
   notifyPaymentRefunded,
 } from "../notifications/notifications.service";
-import { ChargePaymentResult, paymentProvider, PaymentProvider } from "./payment.provider";
+import {
+  ChargePaymentResult,
+  paymentProvider,
+  PaymentProvider,
+  RefundPaymentResult,
+} from "./payment.provider";
 import {
   calculateAmountCents,
   findMatchingPricingRule,
@@ -357,20 +362,17 @@ const toReview = {
   reviewReason: PaymentReviewReason.PROVIDER_OUTCOME_UNKNOWN,
 } as const;
 
-/** Waits for the provider, but not forever. A timeout is UNKNOWN, never a decline. */
-async function withTimeout(
-  work: Promise<ChargePaymentResult>,
-  timeoutMs: number,
-): Promise<ChargePaymentResult> {
+/**
+ * Waits for the provider, but not forever. A timeout, or a provider that throws, is `unknown`:
+ * never a decline, because the remote operation may still complete.
+ */
+async function withTimeout<T>(work: Promise<T>, timeoutMs: number, unknown: T): Promise<T> {
   let timer: NodeJS.Timeout | undefined;
-  const timeout = new Promise<ChargePaymentResult>((resolve) => {
-    timer = setTimeout(
-      () => resolve({ status: "UNKNOWN", failureReason: "Provider timed out locally" }),
-      timeoutMs,
-    );
+  const timeout = new Promise<T>((resolve) => {
+    timer = setTimeout(() => resolve(unknown), timeoutMs);
   });
   try {
-    return await Promise.race([work.catch((): ChargePaymentResult => ({ status: "UNKNOWN" })), timeout]);
+    return await Promise.race([work.catch(() => unknown), timeout]);
   } finally {
     clearTimeout(timer);
   }
@@ -434,6 +436,7 @@ async function runAttempt(
           generation: claim.chargeGeneration,
         }),
         options.timeoutMs ?? PROVIDER_TIMEOUT_MS,
+        { status: "UNKNOWN", failureReason: "Provider timed out or failed locally" },
       );
       if (result.status === "UNKNOWN") {
         // keep the claim: it expires and recovery replays the same key
@@ -678,7 +681,8 @@ export async function retryPayment(paymentId: string, actor: Actor, note?: strin
 export type ResolveInput =
   | { outcome: "PAID"; providerReference: string; note: string }
   | { outcome: "PRICE"; note?: string }
-  | { outcome: "WAIVE"; note: string };
+  | { outcome: "WAIVE"; note: string }
+  | { outcome: "REFUNDED"; providerReference: string; note: string };
 
 /**
  * Settles a payment waiting for a person, with an audit event.
@@ -687,7 +691,8 @@ export type ResolveInput =
  * - PRICE: prices an unpriced payment from the usage it already recorded and the rules now in
  *   force; the amount is set once and the recorded usage is not touched.
  * - WAIVE: settles an unpriced payment at zero, with no provider call.
- * There is deliberately no "not charged" resolution: nothing here can show a charge never
+ * - REFUNDED: for an unknown refund outcome only (never a charge outcome); see resolveAsRefunded.
+ * There is deliberately no "not charged" or "not refunded" resolution: nothing here can show a charge never
  * happened, and an unknown outcome never gets a new key.
  */
 export async function resolvePayment(
@@ -697,6 +702,7 @@ export async function resolvePayment(
   provider: PaymentProvider = paymentProvider,
 ) {
   if (input.outcome === "PAID") return resolveAsPaid(paymentId, actor, input, provider);
+  if (input.outcome === "REFUNDED") return resolveAsRefunded(paymentId, actor, input, provider);
   return resolveUnpriced(paymentId, actor, input);
 }
 
@@ -801,7 +807,7 @@ function assertUnknownOutcome(row: {
 async function resolveUnpriced(
   paymentId: string,
   actor: Actor,
-  input: Exclude<ResolveInput, { outcome: "PAID" }>,
+  input: Extract<ResolveInput, { outcome: "PRICE" | "WAIVE" }>,
 ) {
   const settled = await adminTransaction(paymentId, actor, async (tx, adminId) => {
     const row = await tx.payment.findUniqueOrThrow({ where: { id: paymentId } });
@@ -909,60 +915,518 @@ export async function getPaymentEvents(paymentId: string) {
   });
 }
 
+// ---------------------------------------------------------------------------------------------
+// Refunds (Step 4d): full refunds only, of payments charged under keyed charging. The same
+// machinery as charging: an atomic request, a claim with a database-time lease, a stable key per
+// refund generation, the provider outside transactions, conditional finalization with its audit
+// event in the same transaction, and bounded recovery. Only definitive evidence returns a payment
+// to PAID (and so allows a new key); an unknown outcome waits in review.
+// ---------------------------------------------------------------------------------------------
+
+/** Marks refunds requested under keyed refunding. */
+const REFUND_PROTOCOL = 1;
+/** Refund generations per payment: the first refund plus requests after a definitive rejection. */
+export const MAX_REFUND_GENERATIONS = 3;
+
+/** The same key on every attempt of one refund generation. */
+export const refundKeyFor = (paymentId: string, generation: number) =>
+  `ev-refund:${paymentId}:r${generation}`;
+
+type RefundClaim = { claimToken: string; generation: number; reconcileOnly: boolean; priorAttempts: number };
+
 /**
- * Refund a paid payment
+ * Takes a REFUND_PENDING payment for one worker, in one statement, on the database clock: keyed
+ * refund, attempts left, no live claim, and due (the inline first attempt bypasses the due time
+ * only while never attempted). `reconcileOnly` once the replay window is over: that claim may
+ * look for the refund but must not send or replay one.
  */
-export async function refundPayment(paymentId: string) {
-  // get the payment by its id
-  const payment = await prisma.payment.findUnique({
-    where: { id: paymentId },
-  });
-  if (!payment) {
-    throw new ApiError(404, "Payment not found");
+async function claimRefund(
+  paymentId: string,
+  { respectSchedule }: { respectSchedule: boolean },
+): Promise<RefundClaim | null> {
+  const rows = await prisma.$queryRaw<RefundClaim[]>`
+    UPDATE "Payment"
+    SET "refundClaimToken" = gen_random_uuid()::text,
+        "refundClaimExpiresAt" = clock_timestamp() + make_interval(secs => ${CLAIM_LEASE_SECONDS}::double precision),
+        "refundNextAttemptAt" = clock_timestamp() + make_interval(secs => GREATEST(
+          ${CLAIM_LEASE_SECONDS}::double precision,
+          LEAST(${BACKOFF_BASE_SECONDS}::double precision * power(2::double precision, "refundAttemptCount"), ${BACKOFF_CAP_SECONDS}::double precision))),
+        "refundAttemptCount" = "refundAttemptCount" + 1,
+        "refundFirstAttemptAt" = COALESCE("refundFirstAttemptAt", clock_timestamp()),
+        "updatedAt" = clock_timestamp()
+    WHERE id = ${paymentId}
+      AND status = 'REFUND_PENDING'
+      AND "refundProtocol" = ${REFUND_PROTOCOL}
+      AND "stripePaymentIntentId" IS NOT NULL
+      AND "amountCents" > 0
+      AND currency IS NOT NULL
+      AND "refundAttemptCount" < ${MAX_ATTEMPTS}
+      AND ("refundClaimToken" IS NULL OR "refundClaimExpiresAt" <= clock_timestamp())
+      AND (
+        (NOT ${respectSchedule}::boolean AND "refundAttemptCount" = 0)
+        OR COALESCE("refundNextAttemptAt", "refundRequestedAt" + make_interval(secs => ${INITIAL_DELAY_SECONDS}::double precision)) <= clock_timestamp()
+      )
+    RETURNING "refundClaimToken" AS "claimToken", "refundGeneration" AS "generation",
+      ("refundAttemptCount" - 1) AS "priorAttempts",
+      ("refundFirstAttemptAt" <= clock_timestamp() - make_interval(hours => ${REPLAY_WINDOW_HOURS}::int)) AS "reconcileOnly"`;
+  return rows[0] ?? null;
+}
+
+type RefundSettlement =
+  | { kind: "REFUNDED"; refundId: string }
+  | { kind: "REJECTED"; reason?: string }
+  | { kind: "REVIEW"; reason: string };
+
+/**
+ * Records a refund result only for the worker still holding the claim token and only while the
+ * payment is REFUND_PENDING, in one transaction with its audit event. A stale worker changes
+ * nothing and writes nothing (`won` is false, and it must not notify). Returns what was applied.
+ */
+async function finalizeRefund(
+  paymentId: string,
+  claim: RefundClaim,
+  settlement: RefundSettlement,
+): Promise<{ payment: PaymentObligation; won: boolean; applied: RefundSettlement }> {
+  const apply = (s: RefundSettlement) =>
+    runLockingTransaction(async (tx) => {
+      let data: Prisma.PaymentUncheckedUpdateManyInput;
+      let type: PaymentEventType;
+      let toStatus: PaymentStatus;
+      let providerReference: string | undefined;
+      let note: string | undefined;
+      if (s.kind === "REFUNDED") {
+        type = PaymentEventType.REFUND_COMPLETED;
+        toStatus = PaymentStatus.REFUNDED;
+        providerReference = s.refundId;
+        data = {
+          status: PaymentStatus.REFUNDED,
+          stripeRefundId: s.refundId,
+          refundedAt: new Date(),
+          refundFailureReason: null,
+        };
+      } else if (s.kind === "REJECTED") {
+        type = PaymentEventType.REFUND_FAILED;
+        toStatus = PaymentStatus.PAID;
+        note = (s.reason ?? "Refund rejected by the provider").slice(0, 500);
+        data = { status: PaymentStatus.PAID, refundFailureReason: note };
+      } else {
+        type = PaymentEventType.REFUND_REVIEW;
+        toStatus = PaymentStatus.REQUIRES_REVIEW;
+        note = s.reason.slice(0, 500);
+        data = {
+          status: PaymentStatus.REQUIRES_REVIEW,
+          reviewReason: PaymentReviewReason.REFUND_OUTCOME_UNKNOWN,
+        };
+      }
+      const { count } = await tx.payment.updateMany({
+        where: { id: paymentId, refundClaimToken: claim.claimToken, status: PaymentStatus.REFUND_PENDING },
+        data: { ...data, refundClaimToken: null, refundClaimExpiresAt: null, refundNextAttemptAt: null },
+      });
+      if (count === 1) {
+        await tx.paymentEvent.create({
+          data: {
+            paymentId,
+            type,
+            fromStatus: PaymentStatus.REFUND_PENDING,
+            toStatus,
+            generation: claim.generation,
+            providerReference,
+            note,
+          },
+        });
+      }
+      return count === 1;
+    });
+
+  let applied = settlement;
+  let won: boolean;
+  try {
+    won = await apply(settlement);
+  } catch (error) {
+    // the refund id is already on another payment: a person must look, not retry
+    if (
+      settlement.kind !== "REFUNDED" ||
+      !(error instanceof Prisma.PrismaClientKnownRequestError) ||
+      error.code !== "P2002"
+    ) {
+      throw error;
+    }
+    applied = { kind: "REVIEW", reason: "The provider's refund id is already recorded on another payment" };
+    won = await apply(applied);
   }
+  const payment = await prisma.payment.findUniqueOrThrow({ where: { id: paymentId }, select: paymentSelect });
+  return { payment, won, applied };
+}
 
-  // if the payment is not paid, throw an error
-  if (payment.status !== PaymentStatus.PAID) {
-    throw new ApiError(409, "Only paid payments can be refunded");
-  }
+type RefundOptions = { provider?: PaymentProvider; timeoutMs?: number };
 
-  const { amountCents, currency } = payment;
-  if (!amountCents || !currency) {
-    throw new ApiError(409, "This payment has nothing to refund");
-  }
+/**
+ * One claimed refund attempt: claim, ask the provider outside any transaction, then record the
+ * result conditionally. Returns the payment as it is afterwards.
+ */
+async function runRefundAttempt(
+  paymentId: string,
+  options: RefundOptions & { respectSchedule: boolean },
+): Promise<PaymentObligation> {
+  const provider = options.provider ?? paymentProvider;
+  const claim = await claimRefund(paymentId, { respectSchedule: options.respectSchedule });
+  const load = () => prisma.payment.findUniqueOrThrow({ where: { id: paymentId }, select: paymentSelect });
+  if (!claim) return load();
 
-  // refund the payment through configured provider
-  // in .env, we set to "mock" for testing
-  const refundResult = await paymentProvider.refundPayment({
-    stripePaymentIntentId: payment.stripePaymentIntentId,
-    amountCents,
-  });
+  const row = await load();
+  const { amountCents, currency, stripePaymentIntentId } = row;
+  if (!amountCents || !currency || !stripePaymentIntentId) return row; // cannot happen: the claim requires them
 
-  // if the refund was not successful, throw an error
-  if (refundResult.status !== "REFUNDED") {
-    throw new ApiError(409, refundResult.failureReason ?? "Refund failed");
-  }
-
-  // update the payment status to refunded
-  const refundedPayment = await prisma.payment.update({
-    where: { id: payment.id },
-    data: {
-      status: PaymentStatus.REFUNDED,
-      stripeRefundId: refundResult.stripeRefundId,
-      refundedAt: new Date(),
-    },
-    select: paymentSelect,
-  });
-
-  // notify the user that their payment was refunded
-  await notifyPaymentRefunded(
-    refundedPayment.userId,
-    refundedPayment.id,
+  const match = {
+    paymentId,
+    generation: claim.generation,
+    paymentIntentId: stripePaymentIntentId,
     amountCents,
     currency,
-  );
+  };
 
-  return refundedPayment;
+  let settlement: RefundSettlement;
+  try {
+    if (claim.reconcileOnly) {
+      // replay window over: never send or replay a refund; only look for it
+      const found = await provider.reconcileRefund(match);
+      settlement =
+        found.status === "REFUNDED"
+          ? { kind: "REFUNDED", refundId: found.stripeRefundId }
+          : { kind: "REVIEW", reason: found.reason };
+    } else {
+      // A provider replays its first answer for a key, so a refund that was still pending then would
+      // look pending forever. From the second attempt on, look for it first: only a succeeded,
+      // matching refund settles; anything else falls through to replay the same key.
+      if (claim.priorAttempts > 0) {
+        const found = await withTimeout(
+          provider.reconcileRefund(match),
+          options.timeoutMs ?? PROVIDER_TIMEOUT_MS,
+          { status: "UNRESOLVED" as const, reason: "Refund lookup timed out" },
+        ).catch(() => ({ status: "UNRESOLVED" as const, reason: "Refund lookup failed" }));
+        if (found.status === "REFUNDED") {
+          const done = await finalizeRefund(paymentId, claim, { kind: "REFUNDED", refundId: found.stripeRefundId });
+          if (done.won) {
+            await afterCommit("refund notification", () =>
+              notifyPaymentRefunded(done.payment.userId, done.payment.id, amountCents, currency),
+            );
+          }
+          return done.payment;
+        }
+      }
+      const result: RefundPaymentResult = await withTimeout(
+        provider.refundPayment({
+          paymentId,
+          stripePaymentIntentId,
+          amountCents,
+          currency,
+          idempotencyKey: refundKeyFor(paymentId, claim.generation),
+          generation: claim.generation,
+        }),
+        options.timeoutMs ?? PROVIDER_TIMEOUT_MS,
+        { status: "UNKNOWN", failureReason: "Provider timed out or failed locally" },
+      );
+      if (result.status === "UNKNOWN") return row; // keep the claim: recovery replays the same key
+      settlement =
+        result.status === "REFUNDED"
+          ? { kind: "REFUNDED", refundId: result.stripeRefundId }
+          : result.status === "REJECTED"
+            ? { kind: "REJECTED", reason: result.failureReason }
+            : { kind: "REVIEW", reason: result.failureReason ?? "Refund conflict" };
+    }
+    const { payment, won, applied } = await finalizeRefund(paymentId, claim, settlement);
+    if (won && applied.kind === "REFUNDED") {
+      await afterCommit("refund notification", () =>
+        notifyPaymentRefunded(payment.userId, payment.id, amountCents, currency),
+      );
+    }
+    return payment;
+  } catch {
+    console.error("A refund attempt did not complete; the claim expires and may be recovered");
+    return row;
+  }
+}
+
+/**
+ * Requests a full refund of a paid payment. One transaction re-reads the administrator's role,
+ * locks the payment, rechecks eligibility, moves PAID to REFUND_PENDING and writes its audit
+ * event; only then is the provider called, once, outside any transaction. Refused (409, nothing
+ * changes): not PAID, nothing to refund, not charged under keyed charging, no recorded charge
+ * reference, or out of refund generations. Returns the payment REFUNDED, or REFUND_PENDING when
+ * the outcome is still uncertain (recovery continues with the same key). A definitive rejection
+ * is a 409 with the provider's reason and the payment is PAID again.
+ */
+export async function refundPayment(
+  paymentId: string,
+  actor: Actor,
+  note?: string,
+  options: RefundOptions = {},
+) {
+  await adminTransaction(paymentId, actor, async (tx, adminId) => {
+    const row = await tx.payment.findUniqueOrThrow({ where: { id: paymentId } });
+    if (row.status === PaymentStatus.REFUND_PENDING) {
+      throw new ApiError(409, "A refund of this payment is already in progress");
+    }
+    if (row.status !== PaymentStatus.PAID) {
+      throw new ApiError(409, "Only paid payments can be refunded");
+    }
+    if (!row.amountCents || !row.currency) {
+      throw new ApiError(409, "This payment has nothing to refund");
+    }
+    if (row.chargeProtocol !== CHARGE_PROTOCOL || !row.snapshotAt) {
+      throw new ApiError(
+        409,
+        "This payment was not charged under keyed charging and cannot be refunded here; refund it at the provider and reconcile it by hand",
+      );
+    }
+    if (!row.stripePaymentIntentId) {
+      throw new ApiError(409, "This payment has no recorded charge reference to refund");
+    }
+    if (row.refundGeneration >= MAX_REFUND_GENERATIONS) {
+      throw new ApiError(409, "This payment has used all its refund attempts");
+    }
+
+    const { count } = await tx.payment.updateMany({
+      where: { id: paymentId, status: PaymentStatus.PAID, refundGeneration: row.refundGeneration },
+      data: {
+        status: PaymentStatus.REFUND_PENDING,
+        refundGeneration: { increment: 1 },
+        refundAttemptCount: 0,
+        refundFirstAttemptAt: null,
+        refundClaimToken: null,
+        refundClaimExpiresAt: null,
+        refundNextAttemptAt: null,
+        refundRequestedAt: new Date(),
+        refundProtocol: REFUND_PROTOCOL,
+        refundFailureReason: null,
+      },
+    });
+    if (count !== 1) throw changed();
+
+    await tx.paymentEvent.create({
+      data: {
+        paymentId,
+        actorId: adminId,
+        type: PaymentEventType.REFUND_REQUESTED,
+        fromStatus: PaymentStatus.PAID,
+        toStatus: PaymentStatus.REFUND_PENDING,
+        generation: row.refundGeneration + 1,
+        providerReference: row.stripePaymentIntentId,
+        note,
+      },
+    });
+  });
+
+  // the provider is called only now, outside the transaction
+  const payment = await runRefundAttempt(paymentId, { ...options, respectSchedule: false }).catch(() =>
+    prisma.payment.findUniqueOrThrow({ where: { id: paymentId }, select: paymentSelect }),
+  );
+  if (payment.status === PaymentStatus.PAID) {
+    const rejected = await prisma.payment.findUnique({
+      where: { id: paymentId },
+      select: { refundFailureReason: true },
+    });
+    throw new ApiError(409, rejected?.refundFailureReason ?? "Refund failed");
+  }
+  if (payment.status === PaymentStatus.REQUIRES_REVIEW) {
+    throw new ApiError(409, "The refund outcome is unknown; the payment is waiting for review");
+  }
+  return payment;
+}
+
+/**
+ * Recovers one REFUND_PENDING payment whose claim expired or whose last attempt was uncertain.
+ * Same claim rules and same refund key as the first attempt; only a payment that is due, has
+ * attempts left and has no live claim is taken.
+ */
+export async function recoverRefund(paymentId: string, options: RefundOptions = {}) {
+  return runRefundAttempt(paymentId, { ...options, respectSchedule: true });
+}
+
+/**
+ * Moves refunds that used all their attempts, and have no live claim, to review. At most `limit`
+ * per run; each is its own transaction with its audit event, and the conditional UPDATE has one
+ * winner, so concurrent runs write one event. It never returns the payment to PAID.
+ */
+export async function exhaustRefunds(limit?: number): Promise<number> {
+  const ids = await prisma.$queryRaw<{ id: string }[]>`
+    SELECT id FROM "Payment"
+    WHERE status = 'REFUND_PENDING' AND "refundProtocol" = ${REFUND_PROTOCOL}
+      AND "refundAttemptCount" >= ${MAX_ATTEMPTS}
+      AND ("refundClaimToken" IS NULL OR "refundClaimExpiresAt" <= clock_timestamp())
+    ORDER BY "updatedAt" ASC, id ASC
+    LIMIT ${boundedLimit(limit)}`;
+
+  let exhausted = 0;
+  for (const { id } of ids) {
+    try {
+      const moved = await runLockingTransaction(async (tx) => {
+        const rows = await tx.$queryRaw<{ refundGeneration: number }[]>`
+          UPDATE "Payment"
+          SET status = 'REQUIRES_REVIEW', "reviewReason" = 'REFUND_OUTCOME_UNKNOWN',
+              "refundClaimToken" = NULL, "refundClaimExpiresAt" = NULL, "refundNextAttemptAt" = NULL,
+              "updatedAt" = clock_timestamp()
+          WHERE id = ${id} AND status = 'REFUND_PENDING' AND "refundProtocol" = ${REFUND_PROTOCOL}
+            AND "refundAttemptCount" >= ${MAX_ATTEMPTS}
+            AND ("refundClaimToken" IS NULL OR "refundClaimExpiresAt" <= clock_timestamp())
+          RETURNING "refundGeneration"`;
+        if (!rows[0]) return false;
+        await tx.paymentEvent.create({
+          data: {
+            paymentId: id,
+            type: PaymentEventType.REFUND_EXHAUSTED,
+            fromStatus: PaymentStatus.REFUND_PENDING,
+            toStatus: PaymentStatus.REQUIRES_REVIEW,
+            generation: rows[0].refundGeneration,
+            note: `No settled refund outcome after ${MAX_ATTEMPTS} attempts`,
+          },
+        });
+        return true;
+      });
+      if (moved) exhausted += 1;
+    } catch {
+      console.error("Could not move an exhausted refund to review; the next run retries");
+    }
+  }
+  return exhausted;
+}
+
+/**
+ * One refund recovery run, like processDuePayments: exhausts, then retries due refunds, each
+ * bounded by `limit` (at most 100). Selection is only a hint: the claim decides, atomically.
+ */
+export async function processDueRefunds(options: RecoveryOptions = {}) {
+  const limit = boundedLimit(options.limit);
+  const exhausted = await exhaustRefunds(limit);
+
+  const due = await prisma.$queryRaw<{ id: string }[]>`
+    SELECT id FROM "Payment"
+    WHERE status = 'REFUND_PENDING' AND "refundProtocol" = ${REFUND_PROTOCOL}
+      AND "refundAttemptCount" < ${MAX_ATTEMPTS}
+      AND ("refundClaimToken" IS NULL OR "refundClaimExpiresAt" <= clock_timestamp())
+      AND COALESCE("refundNextAttemptAt", "refundRequestedAt" + make_interval(secs => ${INITIAL_DELAY_SECONDS}::double precision)) <= clock_timestamp()
+    ORDER BY COALESCE("refundNextAttemptAt", "refundRequestedAt") ASC, id ASC
+    LIMIT ${limit}`;
+
+  let failed = 0;
+  for (const { id } of due) {
+    try {
+      await recoverRefund(id, { provider: options.provider, timeoutMs: options.timeoutMs });
+    } catch {
+      failed += 1;
+      console.error("Refund recovery failed for one payment; continuing with the rest");
+    }
+  }
+  return { exhausted, attempted: due.length, failed };
+}
+
+function assertRefundUnknown(row: {
+  status: PaymentStatus;
+  reviewReason: PaymentReviewReason | null;
+  refundProtocol: number | null;
+  refundGeneration: number;
+  amountCents: number | null;
+  currency: string | null;
+  stripePaymentIntentId: string | null;
+}) {
+  if (
+    row.status !== PaymentStatus.REQUIRES_REVIEW ||
+    row.reviewReason !== PaymentReviewReason.REFUND_OUTCOME_UNKNOWN ||
+    row.refundProtocol !== REFUND_PROTOCOL ||
+    row.refundGeneration < 1 ||
+    !row.amountCents ||
+    !row.currency ||
+    !row.stripePaymentIntentId
+  ) {
+    throw new ApiError(409, "Only a payment with an unknown refund outcome can be resolved as refunded");
+  }
+}
+
+/**
+ * Settles a refund whose outcome is unknown, for an administrator who found the refund at the
+ * provider. The provider must confirm that exact refund first: identity, original charge,
+ * generation, amount, currency and succeeded. This is the only resolution refund review accepts;
+ * charge resolutions (PAID, PRICE, WAIVE) and retry refuse it. There is no "not refunded".
+ */
+async function resolveAsRefunded(
+  paymentId: string,
+  actor: Actor,
+  input: Extract<ResolveInput, { outcome: "REFUNDED" }>,
+  provider: PaymentProvider,
+) {
+  assertAdmin(await loadActor(prisma, actor));
+  const before = await prisma.payment.findUnique({ where: { id: paymentId } });
+  if (!before) throw new ApiError(404, "Payment not found");
+  assertRefundUnknown(before);
+
+  const verified = await provider.verifyRefund({
+    paymentId,
+    generation: before.refundGeneration,
+    paymentIntentId: before.stripePaymentIntentId!,
+    amountCents: before.amountCents!,
+    currency: before.currency!,
+    refundId: input.providerReference,
+  });
+  if (verified.status !== "VERIFIED") {
+    throw new ApiError(409, `The provider could not confirm this refund: ${verified.reason}`);
+  }
+
+  let settled: PaymentObligation;
+  try {
+    settled = await adminTransaction(paymentId, actor, async (tx, adminId) => {
+      const row = await tx.payment.findUniqueOrThrow({ where: { id: paymentId } });
+      assertRefundUnknown(row);
+      // verified for this generation, charge and amount: it must still be the same row
+      if (
+        row.refundGeneration !== before.refundGeneration ||
+        row.stripePaymentIntentId !== before.stripePaymentIntentId ||
+        row.amountCents !== before.amountCents ||
+        row.currency !== before.currency
+      ) {
+        throw changed();
+      }
+      const { count } = await tx.payment.updateMany({
+        where: {
+          id: paymentId,
+          status: PaymentStatus.REQUIRES_REVIEW,
+          reviewReason: PaymentReviewReason.REFUND_OUTCOME_UNKNOWN,
+          refundGeneration: row.refundGeneration,
+        },
+        data: {
+          status: PaymentStatus.REFUNDED,
+          reviewReason: null,
+          stripeRefundId: input.providerReference,
+          refundedAt: new Date(),
+          refundFailureReason: null,
+        },
+      });
+      if (count !== 1) throw changed();
+      await tx.paymentEvent.create({
+        data: {
+          paymentId,
+          actorId: adminId,
+          type: PaymentEventType.RESOLVE_REFUNDED,
+          fromStatus: PaymentStatus.REQUIRES_REVIEW,
+          toStatus: PaymentStatus.REFUNDED,
+          generation: row.refundGeneration,
+          providerReference: input.providerReference,
+          note: input.note,
+        },
+      });
+      return tx.payment.findUniqueOrThrow({ where: { id: paymentId }, select: paymentSelect });
+    });
+  } catch (error) {
+    // the refund id already belongs to another payment
+    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002") {
+      throw new ApiError(409, "That provider refund is already recorded on another payment");
+    }
+    throw error;
+  }
+
+  await afterCommit("refund notification", () =>
+    notifyPaymentRefunded(settled.userId, settled.id, settled.amountCents!, settled.currency!),
+  );
+  return settled;
 }
 
 /**

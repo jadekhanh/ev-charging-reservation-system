@@ -1,7 +1,7 @@
 // Infra-free: the recovery job's lifecycle with fake timers. The payment work is mocked; its
 // behaviour is covered by the integration suites.
 import { createRecoveryJob, startPaymentRecoveryScheduler } from "../../src/jobs/paymentRecoveryScheduler";
-import { processDuePayments } from "../../src/modules/billing/billing.service";
+import { processDuePayments, processDueRefunds } from "../../src/modules/billing/billing.service";
 
 const mockEnv = {
   NODE_ENV: "test",
@@ -13,7 +13,10 @@ jest.mock("../../src/config/env", () => ({
     return mockEnv;
   },
 }));
-jest.mock("../../src/modules/billing/billing.service", () => ({ processDuePayments: jest.fn() }));
+jest.mock("../../src/modules/billing/billing.service", () => ({
+  processDuePayments: jest.fn(),
+  processDueRefunds: jest.fn(),
+}));
 
 const deferred = () => {
   let resolve!: () => void;
@@ -28,6 +31,7 @@ const deferred = () => {
 beforeEach(() => {
   jest.useFakeTimers();
   jest.mocked(processDuePayments).mockReset();
+  jest.mocked(processDueRefunds).mockReset();
 });
 afterEach(() => {
   jest.useRealTimers();
@@ -83,11 +87,13 @@ describe("startPaymentRecoveryScheduler", () => {
     startPaymentRecoveryScheduler();
     await jest.advanceTimersByTimeAsync(10 * 60_000);
     expect(processDuePayments).not.toHaveBeenCalled();
+    expect(processDueRefunds).not.toHaveBeenCalled();
   });
 
   it("runs bounded batches on the configured interval otherwise", async () => {
     mockEnv.NODE_ENV = "development";
     jest.mocked(processDuePayments).mockResolvedValue({ exhausted: 0, attempted: 0, failed: 0 });
+    jest.mocked(processDueRefunds).mockResolvedValue({ exhausted: 0, attempted: 0, failed: 0 });
     jest.spyOn(console, "log").mockImplementation(() => undefined);
     const setIntervalSpy = jest.spyOn(global, "setInterval");
 
@@ -96,6 +102,27 @@ describe("startPaymentRecoveryScheduler", () => {
     await jest.advanceTimersByTimeAsync(60_000);
 
     expect(processDuePayments).toHaveBeenCalledWith({ limit: 7 });
+    expect(processDueRefunds).toHaveBeenCalledWith({ limit: 7 });
+    mockEnv.NODE_ENV = "test";
+  });
+
+  it("still runs refund recovery when charge recovery fails, and the reverse", async () => {
+    mockEnv.NODE_ENV = "development";
+    const error = jest.spyOn(console, "error").mockImplementation(() => undefined);
+    jest.spyOn(console, "log").mockImplementation(() => undefined);
+    jest.mocked(processDuePayments).mockRejectedValue(new Error("synthetic"));
+    jest.mocked(processDueRefunds).mockResolvedValue({ exhausted: 0, attempted: 1, failed: 0 });
+
+    startPaymentRecoveryScheduler();
+    await jest.advanceTimersByTimeAsync(60_000);
+    expect(processDueRefunds).toHaveBeenCalledTimes(1);
+    expect(error).toHaveBeenCalledWith("Payment recovery failed:", expect.any(Error));
+
+    jest.mocked(processDuePayments).mockResolvedValue({ exhausted: 0, attempted: 0, failed: 0 });
+    jest.mocked(processDueRefunds).mockRejectedValue(new Error("synthetic"));
+    await jest.advanceTimersByTimeAsync(60_000);
+    expect(processDuePayments).toHaveBeenCalledTimes(2);
+    expect(error).toHaveBeenCalledWith("Refund recovery failed:", expect.any(Error));
     mockEnv.NODE_ENV = "test";
   });
 });

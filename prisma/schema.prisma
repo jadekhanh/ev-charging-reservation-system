@@ -51,6 +51,8 @@ enum PaymentStatus {
     FAILED
     REFUNDED
     REQUIRES_REVIEW
+    // a full refund has been requested and is being (or must still be) settled with the provider
+    REFUND_PENDING
 }
 
 // Why a payment has no amount yet
@@ -60,6 +62,8 @@ enum PaymentReviewReason {
     AMOUNT_OUT_OF_RANGE
     // a charge whose outcome could not be established; a person must check the provider
     PROVIDER_OUTCOME_UNKNOWN
+    // a refund whose outcome could not be established; the payment stays charged until a person decides
+    REFUND_OUTCOME_UNKNOWN
 }
 
 enum BillingType {
@@ -226,8 +230,21 @@ model Payment {
     // When recovery may next claim this payment (Step 4c). Null on a fresh obligation: it is
     // then due shortly after snapshotAt. Judged by the database clock inside the claim.
     nextAttemptAt         DateTime?
+    // Refunds (Step 4d). Separate from the charge columns above, which stay as the charge's record.
+    // refundGeneration is part of the refund idempotency key; 0 means never requested.
+    refundGeneration      Int             @default(0)
+    refundAttemptCount    Int             @default(0)
+    refundFirstAttemptAt  DateTime?
+    refundClaimToken      String?
+    refundClaimExpiresAt  DateTime?
+    refundNextAttemptAt   DateTime?
+    refundRequestedAt     DateTime?
+    // 1 only for refunds requested under keyed refunding. Null is never recovered automatically.
+    refundProtocol        Int?
+    // why the provider definitively rejected the last refund; not part of paymentSelect
+    refundFailureReason   String?
     stripePaymentIntentId String?         @unique
-    stripeRefundId        String?
+    stripeRefundId        String?         @unique
     paidAt                DateTime?
     refundedAt            DateTime?
     createdAt             DateTime        @default(now())
@@ -239,6 +256,7 @@ model Payment {
     @@index([reservationId])
     @@index([status])
     @@index([status, nextAttemptAt])
+    @@index([status, refundNextAttemptAt])
 }
 
 // What an administrator or the recovery job did to a payment, written in the same transaction as
@@ -250,6 +268,12 @@ enum PaymentEventType {
     PRICED
     WAIVED
     EXHAUSTED
+    REFUND_REQUESTED
+    REFUND_COMPLETED
+    REFUND_FAILED
+    REFUND_EXHAUSTED
+    REFUND_REVIEW
+    RESOLVE_REFUNDED
 }
 
 model PaymentEvent {

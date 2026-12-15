@@ -51,11 +51,18 @@ export const retryPaymentSchema = z.strictObject({
 });
 
 /**
+ * Schema for requesting a full refund. No body is fine; only an optional note is accepted.
+ */
+export const refundPaymentSchema = z.strictObject({ note: adminNote.optional() }).optional();
+
+/**
  * Schema for resolving a payment that waits for a person. There is deliberately no "not
  * charged" outcome.
  * - PAID: an unknown provider outcome, with the provider's charge id (verified before use)
  * - PRICE: price an unpriced payment from the usage it recorded
  * - WAIVE: settle an unpriced payment at zero
+ * - REFUNDED: an unknown refund outcome, with the provider's refund id (verified before use)
+ * Refund review accepts only REFUNDED, and REFUNDED accepts only refund review.
  */
 export const resolvePaymentSchema = z.discriminatedUnion("outcome", [
   z.strictObject({
@@ -65,4 +72,9 @@ export const resolvePaymentSchema = z.discriminatedUnion("outcome", [
   }),
   z.strictObject({ outcome: z.literal("PRICE"), note: adminNote.optional() }),
   z.strictObject({ outcome: z.literal("WAIVE"), note: adminNote }),
+  z.strictObject({
+    outcome: z.literal("REFUNDED"),
+    providerReference: z.string().trim().min(1).max(255),
+    note: adminNote,
+  }),
 ]);

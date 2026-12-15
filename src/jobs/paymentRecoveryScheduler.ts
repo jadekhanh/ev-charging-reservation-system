@@ -1,5 +1,5 @@
 import { env } from "../config/env";
-import { processDuePayments } from "../modules/billing/billing.service";
+import { processDuePayments, processDueRefunds } from "../modules/billing/billing.service";
 
 /**
  * A repeating job whose runs never overlap in this process. A run that is still going makes the
@@ -40,8 +40,8 @@ export function createRecoveryJob(options: {
 }
 
 /**
- * Starts the background job that retries payments left PENDING by an uncertain charge. Skipped in
- * tests, which call processDuePayments directly.
+ * Starts the background job that retries payments left PENDING by an uncertain charge and refunds
+ * left REFUND_PENDING by an uncertain refund. Skipped in tests, which call the processors directly.
  */
 export function startPaymentRecoveryScheduler() {
   if (env.NODE_ENV === "test") {
@@ -52,12 +52,21 @@ export function startPaymentRecoveryScheduler() {
     intervalMs: env.PAYMENT_RECOVERY_INTERVAL_SECONDS * 1000,
     label: "Payment recovery",
     run: async () => {
-      const result = await processDuePayments({ limit: env.PAYMENT_RECOVERY_BATCH_SIZE });
-      if (result.exhausted > 0 || result.attempted > 0) {
-        console.log(
-          `Payment recovery: ${result.attempted} attempted, ${result.failed} failed, ${result.exhausted} moved to review`,
-        );
-      }
+      // a failing charge pass must not skip the refund pass
+      const results = await Promise.allSettled([
+        processDuePayments({ limit: env.PAYMENT_RECOVERY_BATCH_SIZE }),
+        processDueRefunds({ limit: env.PAYMENT_RECOVERY_BATCH_SIZE }),
+      ]);
+      const labels = ["Payment", "Refund"];
+      results.forEach((result, i) => {
+        if (result.status === "rejected") {
+          console.error(`${labels[i]} recovery failed:`, result.reason);
+        } else if (result.value.exhausted > 0 || result.value.attempted > 0) {
+          console.log(
+            `${labels[i]} recovery: ${result.value.attempted} attempted, ${result.value.failed} failed, ${result.value.exhausted} moved to review`,
+          );
+        }
+      });
     },
   });
   job.start();

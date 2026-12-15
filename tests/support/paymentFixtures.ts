@@ -17,7 +17,10 @@ import {
   ChargePaymentInput,
   ChargePaymentResult,
   PaymentProvider,
+  ReconcileRefundResult,
   ReconcileResult,
+  RefundPaymentInput,
+  RefundPaymentResult,
   VerifyChargeResult,
 } from "../../src/modules/billing/payment.provider";
 
@@ -108,6 +111,47 @@ export const unpricedFixture = (
     ...overrides,
   });
 
+/** A keyed, charged, refundable payment. */
+export const paidFixture = (overrides: Partial<Prisma.PaymentUncheckedCreateInput> = {}) =>
+  paymentFixture({
+    status: PaymentStatus.PAID,
+    paidAt: new Date(),
+    attemptCount: 1,
+    firstAttemptAt: minutesAgo(5),
+    stripePaymentIntentId: `pi_original_${crypto.randomUUID()}`,
+    ...overrides,
+  });
+
+/** A payment whose refund was requested and is being settled. */
+export const refundPendingFixture = (overrides: Partial<Prisma.PaymentUncheckedCreateInput> = {}) =>
+  paidFixture({
+    status: PaymentStatus.REFUND_PENDING,
+    refundGeneration: 1,
+    refundRequestedAt: minutesAgo(10),
+    refundProtocol: 1,
+    ...overrides,
+  });
+
+/** A payment whose refund outcome is unknown and waits for a person. */
+export const refundReviewFixture = (overrides: Partial<Prisma.PaymentUncheckedCreateInput> = {}) =>
+  paidFixture({
+    status: PaymentStatus.REQUIRES_REVIEW,
+    reviewReason: "REFUND_OUTCOME_UNKNOWN",
+    refundGeneration: 1,
+    refundRequestedAt: minutesAgo(30),
+    refundProtocol: 1,
+    refundAttemptCount: 5,
+    refundFirstAttemptAt: minutesAgo(20),
+    ...overrides,
+  });
+
+/** Makes a refund due now: its lease lapsed and its backoff is over. */
+export const makeRefundDue = (id: string) =>
+  prisma.payment.update({
+    where: { id },
+    data: { refundClaimToken: null, refundClaimExpiresAt: null, refundNextAttemptAt: minutesAgo(1) },
+  });
+
 /** A payment whose charge outcome is unknown and waits for a person. */
 export const unknownOutcomeFixture = (overrides: Partial<Prisma.PaymentUncheckedCreateInput> = {}) =>
   paymentFixture({
@@ -142,7 +186,31 @@ export class FakeProvider implements PaymentProvider {
   });
   reconcileCharge = jest.fn(async () => this.reconcileResult);
   verifyCharge = jest.fn(async () => this.verifyResult);
-  refundPayment = jest.fn();
+
+  // refunds: scripted like charges; the default is a succeeded refund with a fresh id
+  refundInputs: RefundPaymentInput[] = [];
+  refundScript: Array<() => Promise<RefundPaymentResult>> = [];
+  reconcileRefundResult: ReconcileRefundResult = { status: "UNRESOLVED", reason: "synthetic" };
+  verifyRefundResult: VerifyChargeResult = { status: "UNVERIFIED", reason: "synthetic" };
+  private r = 0;
+
+  refundPayment = jest.fn(async (input: RefundPaymentInput) => {
+    this.refundInputs.push(input);
+    const next = this.refundScript.shift();
+    return next
+      ? next()
+      : ({ status: "REFUNDED", stripeRefundId: `re_fake_${++this.r}` } as RefundPaymentResult);
+  });
+  reconcileRefund = jest.fn(async () => this.reconcileRefundResult);
+  verifyRefund = jest.fn(async () => this.verifyRefundResult);
+
+  /** Make every following refund an ambiguous outcome. */
+  alwaysUnknownRefund() {
+    this.refundPayment.mockImplementation(async (input: RefundPaymentInput) => {
+      this.refundInputs.push(input);
+      return { status: "UNKNOWN" } as RefundPaymentResult;
+    });
+  }
 
   /** Make every following charge an ambiguous outcome. */
   alwaysUnknown() {

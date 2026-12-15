@@ -25,7 +25,7 @@ Developed by Phuong Khanh Tran
 
 - Request validation now drops body fields a route's schema does not declare. Declared fields such as `role`, `userId` and times still need authorization and service-level checks.
 - Data written through undeclared fields before that change (for example forged sessions, payments or password hashes) is not detected.
-- A payment that fails or cannot be priced at check-out is recorded but never retried, concurrent refunds are not guarded, and lost notifications are not resent. Real Stripe charging does not work yet: no payment method is collected.
+- A payment that fails or cannot be priced at check-out is recorded and, where uncertain, recovered with the same key; a refund whose outcome stays unknown needs an administrator, and lost notifications are not resent. Real Stripe charging does not work yet: no payment method is collected.
 - Changing a password does not revoke tokens, and there is no logout or revocation: a stolen token works until it expires (1 day).
 - Accounts that registered or promoted themselves as ADMIN keep that role until reviewed.
 
@@ -132,7 +132,12 @@ Check-out records what is owed in the same transaction that completes the sessio
 - Payments written before keyed charging (`PENDING`, `FAILED`, legacy rows with no snapshot) are never charged or retried automatically.
 - A background job (`PAYMENT_RECOVERY_INTERVAL_SECONDS`, default 60; `PAYMENT_RECOVERY_BATCH_SIZE`, default 20, at most 100) retries payments left `PENDING` by an uncertain charge, with the same idempotency key. Retries back off (about 90s, then 2, 4, 8 minutes) and stop after 5 attempts per generation, when the payment moves to `REQUIRES_REVIEW` (`PROVIDER_OUTCOME_UNKNOWN`). Several instances may run it; claims keep them apart.
 - Administrators (`POST /api/billing/payments/:id/retry`, `POST .../resolve`, `GET .../events`): **retry** gives a definitively declined (`FAILED`) payment a new generation, so a new key, up to 5 generations. A payment whose outcome is unknown is never retried with a new key. **Resolve** `PAID` marks an unknown outcome paid only if the provider confirms that exact charge (payment, generation, amount, currency, succeeded). **Resolve** `PRICE` prices an unpriced payment from the usage it recorded (once; a zero price needs no provider), and `WAIVE` settles it at zero. There is no "not charged" resolution. Every action writes an audit event in the same transaction; events cannot be edited but can be deleted by anyone with table access, so they are not tamper-proof.
-- The mock provider replays by idempotency key from process memory. That proves in-process behaviour only, not idempotency across processes or restarts; the real guarantee is Stripe's.
+- **Refunds** (`POST /api/billing/payments/:id/refund`, admin, optional `{note}`; full refunds only). Only a `PAID`, keyed (`chargeProtocol` 1), priced payment with a charge reference and an amount above zero is eligible, up to 3 refund generations. The request atomically moves it to `REFUND_PENDING` with a `REFUND_REQUESTED` event, then makes one attempt with key `ev-refund:{paymentId}:r{refundGeneration}`. Responses: 200 `REFUNDED`; 202 `REFUND_PENDING` (outcome uncertain); 409 (ineligible, in progress, or definitively rejected, with the reason; the payment is `PAID` again and the next request uses a new key).
+- Only a verified succeeded refund becomes `REFUNDED`. A Stripe refund still `pending` is **not** refunded: it stays `REFUND_PENDING` and recovery replays the same key (5 attempts per generation, same backoff, 23h replay window, then only a reconciliation search). Webhooks are not implemented. A payment returns to `PAID` only after a definitive rejection (failed or canceled refund, no charge reference, or `charge_not_refundable` / `refund_disputed_payment`). Timeouts, network and server errors, `charge_already_refunded`, `resource_missing` and conflicts never do. Exhausted, conflicting or unresolved refunds become `REQUIRES_REVIEW` with reason `REFUND_OUTCOME_UNKNOWN`; the scheduler never touches them again.
+- **Resolve** `REFUNDED` (`{outcome, providerReference, note}`) settles a `REFUND_OUTCOME_UNKNOWN` review only if the provider confirms that refund (payment, original charge, generation, amount, currency, succeeded). There is no "not refunded" resolution. Charge actions (retry, resolve `PAID`/`PRICE`/`WAIVE`) refuse refund reviews.
+- The original charge reference and the pricing snapshot are never changed by a refund. Database triggers keep a refunded payment final and freeze `stripePaymentIntentId` and `stripeRefundId` once set (a refund id is also unique).
+- **Not covered by the refund workflow:** legacy and pre-keyed `PAID` payments (no `chargeProtocol`, no snapshot, or no charge reference) are refused with 409. Refund them at the provider by hand and record it outside this system; an administrator must reconcile them. Nobody is alerted when a refund needs review.
+- The mock provider replays by idempotency key and refund key from process memory. That proves in-process behaviour only, not idempotency across processes or restarts; the real guarantee is Stripe's.
 
 **Migrating existing data** (`20261215000000` and `20261215000100`):
 
@@ -147,6 +152,14 @@ If the second migration fails it is one transaction, so nothing from it remains 
 1. Stop the application, so no old instance charges without keys while the new one runs.
 2. Run the read-only `scripts/preflight-payment-claims.sql` with `psql`. It blocks nothing; it lists `PENDING` and `FAILED` payments written before keyed charging. A charge may already have reached the provider without a key for any of them: check the provider (by payment id in the intent metadata, or the amount and time) before any manual action.
 3. Run `npx prisma migrate deploy`, then start the new version. Existing rows get a null `chargeProtocol` and are never claimed.
+
+**Migrating for refunds** (`20261218000000` and `20261218000100`):
+
+1. Stop the application.
+2. Run the read-only `scripts/preflight-payment-refunds.sql` with `psql`. Duplicate `stripeRefundId` values block the migration and must be reviewed by a person. It also lists `PAID` payments the refund workflow will refuse and existing `REFUNDED` rows (which become final).
+3. Run `npx prisma migrate deploy`, then start the new version.
+
+If the second migration fails it is one transaction, so nothing from it remains. Fix the cause, run `npx prisma migrate resolve --rolled-back 20261218000100_add_payment_refunds`, then deploy again.
 
 The second migration is one transaction; if it fails nothing from it remains (the enum value from the first stays, which is harmless). Fix the cause, run `npx prisma migrate resolve --rolled-back 20261216000100_add_payment_claims`, then deploy again.
 
@@ -276,7 +289,7 @@ Each payment has the following fields:
 - reservation id
 - amount in cents
 - currency
-- status: PENDING, PAID, FAILED, REFUNDED, or REQUIRES_REVIEW
+- status: PENDING, PAID, FAILED, REFUND_PENDING, REFUNDED, or REQUIRES_REVIEW
 - Stripe payment intent id (optional)
 - Stripe refund id (optional)
 
@@ -308,7 +321,7 @@ The project includes a total of 59 automated API and integration tests using Jes
 - Concurrency tests for simultaneous booking attempts on the same charger/time slot
 - Availability tests for available chargers, available stations, nearby geo search, time-slot generation, overlapping reservations, Redis holds, connector/power-level filters, invalid query parameters, and unauthenticated requests
 - Charging session lifecycle tests: check-in, check-out, no-shows, ownership checks, and active-session cancellation blocking
-- Billing tests: pricing rule creation, cost estimation, payment on check-out, admin refunds, and payment claims, leases, idempotency, scheduled recovery and admin retry/resolve (fake provider, fake Stripe client and the process-local mock only; no network)
+- Billing tests: pricing rule creation, cost estimation, payment on check-out, admin refunds, refund claims, recovery, review and database protections, and payment claims, leases, idempotency, scheduled recovery and admin retry/resolve (fake provider, fake Stripe client and the process-local mock only; no network)
 - Notification tests: list, mark as read, ownership checks, and event-triggered notifications
 
 ## Tech Stack

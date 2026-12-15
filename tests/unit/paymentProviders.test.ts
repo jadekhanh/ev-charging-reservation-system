@@ -7,6 +7,7 @@ import {
   StripeChargeClient,
   StripePaymentIntent,
   StripePaymentProvider,
+  StripeRefund,
 } from "../../src/modules/billing/payment.provider";
 
 jest.mock("../../src/config/env", () => ({
@@ -66,8 +67,14 @@ function fakeClient(overrides: Partial<StripeChargeClient["paymentIntents"]> = {
   const create = jest.fn();
   const search = jest.fn();
   const retrieve = jest.fn();
-  const client: StripeChargeClient = { paymentIntents: { create, search, retrieve, ...overrides } };
-  return { client, create, search, retrieve };
+  const refundCreate = jest.fn();
+  const refundList = jest.fn();
+  const refundRetrieve = jest.fn();
+  const client: StripeChargeClient = {
+    paymentIntents: { create, search, retrieve, ...overrides },
+    refunds: { create: refundCreate, list: refundList, retrieve: refundRetrieve },
+  };
+  return { client, create, search, retrieve, refundCreate, refundList, refundRetrieve };
 }
 const provider = (client: StripeChargeClient) =>
   new StripePaymentProvider("sk_test_synthetic_not_real", client);
@@ -170,9 +177,11 @@ describe("Stripe reconciliation (fake client)", () => {
   });
 });
 
+const rawError = (extra: Record<string, unknown> = {}) =>
+  ({ message: "synthetic", ...extra }) as never;
+
 describe("classification against the installed Stripe SDK error classes (offline)", () => {
-  const raw = (extra: Record<string, unknown> = {}) =>
-    ({ message: "synthetic", ...extra }) as never;
+  const raw = rawError;
   const classify = async (error: unknown) => {
     const { client, create } = fakeClient();
     create.mockRejectedValue(error);
@@ -231,5 +240,197 @@ describe("charge verification", () => {
     expect((await mock.verifyCharge({ ...ok, amountCents: 501 })).status).toBe("UNVERIFIED");
     expect((await mock.verifyCharge({ ...ok, paymentIntentId: "mock_pi_other" })).status).toBe("UNVERIFIED");
     expect((await new MockPaymentProvider().verifyCharge(ok)).status).toBe("UNVERIFIED"); // process-local
+  });
+});
+
+describe("refunds (fake Stripe client and the real SDK error classes, offline)", () => {
+  const refundInput = {
+    paymentId: "pay-1",
+    stripePaymentIntentId: "pi_orig",
+    amountCents: 500,
+    currency: "USD",
+    idempotencyKey: "ev-refund:pay-1:r1",
+    generation: 1,
+  };
+  const match = { paymentId: "pay-1", generation: 1, paymentIntentId: "pi_orig", amountCents: 500, currency: "USD" };
+  const refund = (over: Partial<StripeRefund> = {}): StripeRefund => ({
+    id: "re_1",
+    status: "succeeded",
+    amount: 500,
+    currency: "usd",
+    payment_intent: "pi_orig",
+    metadata: { paymentId: "pay-1", refundGeneration: "1" },
+    ...over,
+  });
+  const refunding = (outcome: StripeRefund | unknown) => {
+    const f = fakeClient();
+    if (outcome instanceof Error || typeof outcome === "string") f.refundCreate.mockRejectedValue(outcome);
+    else f.refundCreate.mockResolvedValue(outcome);
+    return { ...f, result: () => provider(f.client).refundPayment(refundInput) };
+  };
+
+  it("sends the key, the original charge, the amount and its identity, with no retries", async () => {
+    const { refundCreate, result } = refunding(refund());
+    expect(await result()).toEqual({ status: "REFUNDED", stripeRefundId: "re_1" });
+    const [params, options] = refundCreate.mock.calls[0];
+    expect(params).toMatchObject({
+      payment_intent: "pi_orig",
+      amount: 500,
+      metadata: { paymentId: "pay-1", refundGeneration: "1" },
+    });
+    expect(options).toMatchObject({ idempotencyKey: "ev-refund:pay-1:r1", maxNetworkRetries: 0 });
+  });
+
+  it("accepts the payment intent as an object", async () => {
+    expect((await refunding(refund({ payment_intent: { id: "pi_orig" } })).result()).status).toBe("REFUNDED");
+  });
+
+  it("never treats a pending or unsettled refund as refunded", async () => {
+    for (const status of ["pending", "requires_action", null]) {
+      expect((await refunding(refund({ status })).result()).status).toBe("UNKNOWN");
+    }
+  });
+
+  it("rejects only a refund the provider reports as failed or canceled", async () => {
+    for (const status of ["failed", "canceled"]) {
+      expect((await refunding(refund({ status })).result()).status).toBe("REJECTED");
+    }
+  });
+
+  it.each([
+    ["another amount", refund({ amount: 499 })],
+    ["another currency", refund({ currency: "eur" })],
+    ["another charge", refund({ payment_intent: "pi_other" })],
+    ["another payment", refund({ metadata: { paymentId: "pay-2", refundGeneration: "1" } })],
+    ["another generation", refund({ metadata: { paymentId: "pay-1", refundGeneration: "2" } })],
+    ["no metadata", refund({ metadata: null })],
+  ])("will not call a succeeded refund with %s this payment's", async (_label, odd) => {
+    expect((await refunding(odd).result()).status).toBe("CONFLICT");
+  });
+
+  it("refuses without calling when there is no original charge reference", async () => {
+    const { client, refundCreate } = fakeClient();
+    const result = await provider(client).refundPayment({ ...refundInput, stripePaymentIntentId: null });
+    expect(result.status).toBe("REJECTED");
+    expect(refundCreate).not.toHaveBeenCalled();
+  });
+
+  it("classifies the real SDK errors conservatively", async () => {
+    const E = Stripe.errors;
+    const invalid = (code: string) => new E.StripeInvalidRequestError(rawError({ code }));
+    const status = async (error: unknown) => (await refunding(error).result()).status;
+
+    expect(await status(invalid("charge_not_refundable"))).toBe("REJECTED");
+    expect(await status(invalid("refund_disputed_payment"))).toBe("REJECTED");
+    // may be this very refund, made by an attempt whose answer was lost
+    expect(await status(invalid("charge_already_refunded"))).toBe("UNKNOWN");
+    expect(await status(invalid("resource_missing"))).toBe("UNKNOWN");
+    expect(await status(invalid("charge_disputed"))).toBe("UNKNOWN");
+    expect(await status(new E.StripeConnectionError(rawError()))).toBe("UNKNOWN");
+    expect(await status(new E.StripeAPIError(rawError()))).toBe("UNKNOWN");
+    expect(await status(new E.StripeRateLimitError(rawError()))).toBe("UNKNOWN");
+    expect(await status(new E.StripeAuthenticationError(rawError()))).toBe("UNKNOWN");
+    expect(await status(new E.StripeCardError(rawError()))).toBe("UNKNOWN");
+    expect(await status(new E.StripeIdempotencyError(rawError({ code: "idempotency_key_in_use" })))).toBe("UNKNOWN");
+    expect(await status(new E.StripeIdempotencyError(rawError()))).toBe("CONFLICT");
+    expect(await status("boom")).toBe("UNKNOWN");
+  });
+
+  describe("reconciliation", () => {
+    const reconcile = (data: StripeRefund[], has_more = false) => {
+      const f = fakeClient();
+      f.refundList.mockResolvedValue({ data, has_more });
+      return provider(f.client).reconcileRefund(match);
+    };
+
+    it("finds only one fully matching succeeded refund of this generation", async () => {
+      expect(await reconcile([refund()])).toEqual({ status: "REFUNDED", stripeRefundId: "re_1" });
+      // another generation's or another payment's refund of the same charge is not in the way
+      const others = [
+        refund({ id: "re_g2", metadata: { paymentId: "pay-1", refundGeneration: "2" } }),
+        refund({ id: "re_other", metadata: { paymentId: "pay-9", refundGeneration: "1" } }),
+      ];
+      expect((await reconcile([refund(), ...others])).status).toBe("REFUNDED");
+    });
+
+    it.each([
+      ["nothing", []],
+      ["only another generation", [refund({ metadata: { paymentId: "pay-1", refundGeneration: "2" } })]],
+      ["two matches", [refund(), refund({ id: "re_2" })]],
+      ["a pending refund", [refund({ status: "pending" })]],
+      ["a failed refund", [refund({ status: "failed" })]],
+      ["another amount", [refund({ amount: 100 })]],
+      ["another currency", [refund({ currency: "eur" })]],
+      ["another charge", [refund({ payment_intent: "pi_other" })]],
+    ])("leaves %s unresolved", async (_label, data) => {
+      expect((await reconcile(data)).status).toBe("UNRESOLVED");
+    });
+
+    it("leaves a truncated list and a failed lookup unresolved", async () => {
+      expect((await reconcile([refund()], true)).status).toBe("UNRESOLVED");
+      const f = fakeClient();
+      f.refundList.mockRejectedValue(new Error("synthetic"));
+      expect((await provider(f.client).reconcileRefund(match)).status).toBe("UNRESOLVED");
+    });
+  });
+
+  describe("verification", () => {
+    const verify = (found: StripeRefund | Error, refundId = "re_1") => {
+      const f = fakeClient();
+      if (found instanceof Error) f.refundRetrieve.mockRejectedValue(found);
+      else f.refundRetrieve.mockResolvedValue(found);
+      return provider(f.client).verifyRefund({ ...match, refundId });
+    };
+
+    it("verifies only the exact succeeded refund", async () => {
+      expect((await verify(refund())).status).toBe("VERIFIED");
+    });
+
+    it.each([
+      ["pending", refund({ status: "pending" })],
+      ["failed", refund({ status: "failed" })],
+      ["another amount", refund({ amount: 1 })],
+      ["another currency", refund({ currency: "eur" })],
+      ["another charge", refund({ payment_intent: "pi_other" })],
+      ["another payment", refund({ metadata: { paymentId: "pay-2", refundGeneration: "1" } })],
+      ["another generation", refund({ metadata: { paymentId: "pay-1", refundGeneration: "2" } })],
+      ["another refund id", refund({ id: "re_other" })],
+      ["a failed lookup", new Error("synthetic")],
+    ])("does not verify %s", async (_label, found) => {
+      expect((await verify(found)).status).toBe("UNVERIFIED");
+    });
+  });
+});
+
+describe("mock refunds (process-local memory)", () => {
+  const refundInput = {
+    paymentId: "pay-1",
+    stripePaymentIntentId: "pi_orig",
+    amountCents: 500,
+    currency: "USD",
+    idempotencyKey: "ev-refund:pay-1:r1",
+    generation: 1,
+  };
+  const match = { paymentId: "pay-1", generation: 1, paymentIntentId: "pi_orig", amountCents: 500, currency: "USD" };
+
+  it("replays by key, detects changed parameters and needs a charge reference", async () => {
+    const mock = new MockPaymentProvider();
+    const first = await mock.refundPayment(refundInput);
+    expect(first.status).toBe("REFUNDED");
+    expect(await mock.refundPayment(refundInput)).toEqual(first);
+    expect((await mock.refundPayment({ ...refundInput, amountCents: 499 })).status).toBe("CONFLICT");
+    expect((await mock.refundPayment({ ...refundInput, idempotencyKey: "other", stripePaymentIntentId: null })).status).toBe("REJECTED");
+  });
+
+  it("reconciles and verifies only refunds it made, with the same parameters", async () => {
+    const mock = new MockPaymentProvider();
+    expect((await mock.reconcileRefund(match)).status).toBe("UNRESOLVED");
+    const made = (await mock.refundPayment(refundInput)) as { stripeRefundId: string };
+    expect(await mock.reconcileRefund(match)).toEqual({ status: "REFUNDED", stripeRefundId: made.stripeRefundId });
+    expect((await mock.verifyRefund({ ...match, refundId: made.stripeRefundId })).status).toBe("VERIFIED");
+    expect((await mock.verifyRefund({ ...match, refundId: "mock_re_other" })).status).toBe("UNVERIFIED");
+    expect((await mock.verifyRefund({ ...match, generation: 2, refundId: made.stripeRefundId })).status).toBe("UNVERIFIED");
+    // nothing is shared between instances
+    expect((await new MockPaymentProvider().reconcileRefund(match)).status).toBe("UNRESOLVED");
   });
 });

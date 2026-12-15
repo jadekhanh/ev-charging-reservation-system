@@ -67,23 +67,57 @@ export type VerifyChargeResult =
   | { status: "UNVERIFIED"; reason: string };
 
 /**
- * Input data for refunding a payment
- * Does not need userEmail because refund response only needs intent id and amount
+ * Input data for refunding a payment in full. All of it comes from the stored payment, never
+ * from the request, and it is the same on every attempt of one refund generation.
  */
 export type RefundPaymentInput = {
-  stripePaymentIntentId?: string | null;
+  paymentId: string;
+  // the original charge: a refund without one cannot be made
+  stripePaymentIntentId: string | null;
   amountCents: number;
+  currency: string;
+  // stable per payment and refund generation: the same key is sent on every replay
+  idempotencyKey: string;
+  generation: number;
 };
 
 /**
- * Result of refunding a payment
- * Does not need userEmail because refund response only needs refund id and status
+ * Result of one refund request.
+ * - REFUNDED: the provider confirms a refund that succeeded, and it matches this payment.
+ * - REJECTED: definitive evidence that this logical refund did not happen and cannot happen: the
+ *   provider reports it failed or was canceled, a request error that creates no refund, or no
+ *   charge reference to refund (nothing was sent). Only this may return a payment to PAID.
+ * - UNKNOWN: no trustworthy answer, or a refund still pending (it may yet succeed or fail).
+ * - CONFLICT: the key was reused with other parameters, or the answer does not match the payment.
  */
-export type RefundPaymentResult = {
-  status: "REFUNDED" | "FAILED";
-  stripeRefundId?: string;
-  failureReason?: string;
+export type RefundPaymentResult =
+  | { status: "REFUNDED"; stripeRefundId: string }
+  | { status: "REJECTED"; failureReason?: string }
+  | { status: "UNKNOWN"; failureReason?: string }
+  | { status: "CONFLICT"; failureReason?: string };
+
+/**
+ * What a refund must match before it counts as this payment's refund
+ */
+export type RefundMatchInput = {
+  paymentId: string;
+  generation: number;
+  paymentIntentId: string;
+  amountCents: number;
+  currency: string;
 };
+
+/**
+ * Result of looking for a refund whose outcome is unknown. REFUNDED only for exactly one refund
+ * that matches identity, original charge, generation, amount and currency and has succeeded.
+ * Anything else (none, several, a mismatch, pending, failed, lookup failed) is UNRESOLVED and
+ * needs a person: it never lets a new refund key be used.
+ */
+export type ReconcileRefundResult =
+  | { status: "REFUNDED"; stripeRefundId: string }
+  | { status: "UNRESOLVED"; reason: string };
+
+export type VerifyRefundInput = RefundMatchInput & { refundId: string };
 
 /**
  * Interface for a payment provider
@@ -93,7 +127,18 @@ export interface PaymentProvider {
   reconcileCharge(input: ReconcileInput): Promise<ReconcileResult>;
   verifyCharge(input: VerifyChargeInput): Promise<VerifyChargeResult>;
   refundPayment(input: RefundPaymentInput): Promise<RefundPaymentResult>;
+  reconcileRefund(input: RefundMatchInput): Promise<ReconcileRefundResult>;
+  verifyRefund(input: VerifyRefundInput): Promise<VerifyChargeResult>;
 }
+
+const refundFingerprint = (input: RefundMatchInput) =>
+  JSON.stringify([
+    input.paymentId,
+    input.paymentIntentId,
+    input.amountCents,
+    input.currency.toLowerCase(),
+    input.generation,
+  ]);
 
 /**
  * Mock payment provider for testing and local development.
@@ -101,10 +146,11 @@ export interface PaymentProvider {
  * result, the same key with other parameters is a CONFLICT. LIMITATION: the memory is per
  * process and is lost on restart, so it proves nothing about idempotency across processes or
  * restarts; real cross-process behaviour is the provider's, not the mock's.
- * Refunds return "REFUNDED" and a mock refund id.
+ * Refunds replay the same way, so the same limits apply.
  */
 export class MockPaymentProvider implements PaymentProvider {
   private charges = new Map<string, { fingerprint: string; result: ChargePaymentResult }>();
+  private refunds = new Map<string, { fingerprint: string; result: RefundPaymentResult }>();
 
   async chargePayment(input: ChargePaymentInput): Promise<ChargePaymentResult> {
     const fingerprint = JSON.stringify([
@@ -155,13 +201,45 @@ export class MockPaymentProvider implements PaymentProvider {
     return { status: "UNVERIFIED", reason: "Mock provider has no such charge" };
   }
 
-  async refundPayment(
-    _input: RefundPaymentInput,
-  ): Promise<RefundPaymentResult> {
-    return {
-      status: "REFUNDED",
-      stripeRefundId: `mock_re_${randomUUID()}`,
-    };
+  // Refunds replay by key like Stripe's. A refund needs the original charge reference.
+  async refundPayment(input: RefundPaymentInput): Promise<RefundPaymentResult> {
+    if (!input.stripePaymentIntentId) {
+      return { status: "REJECTED", failureReason: "Missing original charge reference" };
+    }
+    const fingerprint = refundFingerprint({ ...input, paymentIntentId: input.stripePaymentIntentId });
+    const known = this.refunds.get(input.idempotencyKey);
+    if (known) {
+      return known.fingerprint === fingerprint
+        ? known.result
+        : { status: "CONFLICT", failureReason: "Idempotency key reused with different parameters" };
+    }
+    const result: RefundPaymentResult = { status: "REFUNDED", stripeRefundId: `mock_re_${randomUUID()}` };
+    this.refunds.set(input.idempotencyKey, { fingerprint, result });
+    return result;
+  }
+
+  async reconcileRefund(input: RefundMatchInput): Promise<ReconcileRefundResult> {
+    const fingerprint = refundFingerprint(input);
+    for (const known of this.refunds.values()) {
+      if (known.fingerprint === fingerprint && known.result.status === "REFUNDED") {
+        return { status: "REFUNDED", stripeRefundId: known.result.stripeRefundId };
+      }
+    }
+    return { status: "UNRESOLVED", reason: "Mock provider has no record of this refund" };
+  }
+
+  async verifyRefund(input: VerifyRefundInput): Promise<VerifyChargeResult> {
+    const fingerprint = refundFingerprint(input);
+    for (const known of this.refunds.values()) {
+      if (
+        known.fingerprint === fingerprint &&
+        known.result.status === "REFUNDED" &&
+        known.result.stripeRefundId === input.refundId
+      ) {
+        return { status: "VERIFIED" };
+      }
+    }
+    return { status: "UNVERIFIED", reason: "Mock provider has no such refund" };
   }
 }
 
@@ -176,7 +254,26 @@ export type StripePaymentIntent = {
   currency?: string;
   metadata?: Record<string, string> | null;
 };
+export type StripeRefund = {
+  id: string;
+  status: string | null;
+  amount?: number;
+  currency?: string;
+  payment_intent?: string | { id: string } | null;
+  metadata?: Record<string, string> | null;
+};
 export interface StripeChargeClient {
+  refunds: {
+    create(
+      params: Record<string, unknown>,
+      options: { idempotencyKey: string; timeout: number; maxNetworkRetries: number },
+    ): Promise<StripeRefund>;
+    list(params: {
+      payment_intent: string;
+      limit: number;
+    }): Promise<{ data: StripeRefund[]; has_more: boolean }>;
+    retrieve(id: string): Promise<StripeRefund>;
+  };
   paymentIntents: {
     create(
       params: Record<string, unknown>,
@@ -324,44 +421,117 @@ export class StripePaymentProvider implements PaymentProvider {
     return { status: "VERIFIED" };
   }
 
-  // Refunds a payment and returns the refund result
+  // Creates a full refund with a stable key. Only a succeeded refund that matches this payment is
+  // REFUNDED. A pending refund is not: it may still fail, so it stays UNKNOWN and is looked at
+  // again with the same key. Only definitive evidence of failure is REJECTED.
   async refundPayment(input: RefundPaymentInput): Promise<RefundPaymentResult> {
-    // if the payment intent id is not provided, return a failure result
     if (!input.stripePaymentIntentId) {
-      return {
-        status: "FAILED",
-        failureReason: "Missing Stripe payment intent id",
-      };
+      return { status: "REJECTED", failureReason: "Missing original charge reference" };
     }
-
+    const match: RefundMatchInput = {
+      paymentId: input.paymentId,
+      generation: input.generation,
+      paymentIntentId: input.stripePaymentIntentId,
+      amountCents: input.amountCents,
+      currency: input.currency,
+    };
     try {
-      // create a new refund
-      const refund = await this.stripe.refunds.create({
-        payment_intent: input.stripePaymentIntentId,
-        amount: input.amountCents,
-      });
-
-      // if the refund is successful or pending, return the result
-      if (refund.status === "succeeded" || refund.status === "pending") {
-        return {
-          status: "REFUNDED",
-          stripeRefundId: refund.id,
-        };
+      const refund = await this.charges.refunds.create(
+        {
+          payment_intent: input.stripePaymentIntentId,
+          amount: input.amountCents,
+          metadata: { paymentId: input.paymentId, refundGeneration: String(input.generation) },
+        },
+        {
+          idempotencyKey: input.idempotencyKey,
+          timeout: STRIPE_REQUEST_TIMEOUT_MS,
+          maxNetworkRetries: 0,
+        },
+      );
+      if (refund.status === "succeeded") {
+        return refundMatches(refund, match)
+          ? { status: "REFUNDED", stripeRefundId: refund.id }
+          : { status: "CONFLICT", failureReason: "Refund does not match the payment" };
       }
-
-      // if the refund is not successful or pending, return a failure result
-      return {
-        status: "FAILED",
-        failureReason: `Refund status: ${refund.status}`,
-      };
+      if (refund.status === "failed" || refund.status === "canceled") {
+        return { status: "REJECTED", failureReason: `Refund status: ${refund.status}` };
+      }
+      // pending, requires_action, anything else: not settled, not refused
+      return { status: "UNKNOWN", failureReason: `Refund status: ${refund.status}` };
     } catch (error) {
-      return {
-        status: "FAILED",
-        failureReason:
-          error instanceof Error ? error.message : "Stripe refund failed",
-      };
+      return classifyStripeRefundError(error);
     }
   }
+
+  // Looks for this payment's refund among the refunds of its original charge. REFUNDED only for
+  // exactly one result that matches identity, charge, generation, amount, currency and succeeded.
+  async reconcileRefund(input: RefundMatchInput): Promise<ReconcileRefundResult> {
+    let found: { data: StripeRefund[]; has_more: boolean };
+    try {
+      found = await this.charges.refunds.list({ payment_intent: input.paymentIntentId, limit: 100 });
+    } catch {
+      return { status: "UNRESOLVED", reason: "Provider refund lookup failed" };
+    }
+    // refunds of the same charge that belong to another generation are not this refund
+    const ours = found.data.filter(
+      (r) =>
+        r.metadata?.paymentId === input.paymentId &&
+        r.metadata?.refundGeneration === String(input.generation),
+    );
+    if (found.has_more) return { status: "UNRESOLVED", reason: "Too many refunds to check" };
+    if (ours.length === 0) return { status: "UNRESOLVED", reason: "No matching refund found" };
+    if (ours.length > 1) return { status: "UNRESOLVED", reason: "Ambiguous refunds found" };
+    return refundMatches(ours[0], input)
+      ? { status: "REFUNDED", stripeRefundId: ours[0].id }
+      : { status: "UNRESOLVED", reason: "Found refund does not match the payment or has not succeeded" };
+  }
+
+  // Fetches one refund by id and checks it is this payment's succeeded refund.
+  async verifyRefund(input: VerifyRefundInput): Promise<VerifyChargeResult> {
+    let refund: StripeRefund;
+    try {
+      refund = await this.charges.refunds.retrieve(input.refundId);
+    } catch {
+      return { status: "UNVERIFIED", reason: "Provider lookup failed" };
+    }
+    return refund.id === input.refundId && refundMatches(refund, input)
+      ? { status: "VERIFIED" }
+      : { status: "UNVERIFIED", reason: "Refund does not match the payment or has not succeeded" };
+  }
+}
+
+/**
+ * A refund counts as this payment's only if identity (metadata), original charge, generation,
+ * amount, currency and a succeeded status all match.
+ */
+function refundMatches(refund: StripeRefund, input: RefundMatchInput): boolean {
+  const intent = typeof refund.payment_intent === "string" ? refund.payment_intent : refund.payment_intent?.id;
+  return (
+    refund.status === "succeeded" &&
+    refund.metadata?.paymentId === input.paymentId &&
+    refund.metadata?.refundGeneration === String(input.generation) &&
+    intent === input.paymentIntentId &&
+    refund.amount === input.amountCents &&
+    refund.currency?.toLowerCase() === input.currency.toLowerCase()
+  );
+}
+
+// Request errors for which Stripe creates no refund. Everything else is unknown, including
+// charge_already_refunded: it may be this refund, made by an attempt whose answer was lost.
+const DEFINITIVE_REFUND_ERROR_CODES = new Set(["charge_not_refundable", "refund_disputed_payment"]);
+
+function classifyStripeRefundError(error: unknown): RefundPaymentResult {
+  const e = (error ?? {}) as StripeErrorShape;
+  const reason = typeof e.message === "string" ? e.message : "Stripe refund failed";
+  if (e.type === "StripeIdempotencyError") {
+    return e.code === "idempotency_key_in_use"
+      ? { status: "UNKNOWN", failureReason: reason }
+      : { status: "CONFLICT", failureReason: reason };
+  }
+  if (e.type === "StripeInvalidRequestError" && e.code && DEFINITIVE_REFUND_ERROR_CODES.has(e.code)) {
+    return { status: "REJECTED", failureReason: reason };
+  }
+  return { status: "UNKNOWN", failureReason: reason };
 }
 
 // Maps a Stripe error to a charge result. Only a card error is a definitive decline.

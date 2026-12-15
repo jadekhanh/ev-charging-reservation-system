@@ -53,6 +53,8 @@ class FakeProvider implements PaymentProvider {
   });
   verifyCharge = jest.fn();
   refundPayment = jest.fn();
+  reconcileRefund = jest.fn();
+  verifyRefund = jest.fn();
 }
 
 const gate = () => {
