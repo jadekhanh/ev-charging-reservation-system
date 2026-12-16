@@ -1,51 +1,17 @@
 import { env } from "../config/env";
+import { createRecoveryJob, JobHandle, NOOP_JOB } from "./repeatingJob";
 import { processDuePayments, processDueRefunds } from "../modules/billing/billing.service";
 
-/**
- * A repeating job whose runs never overlap in this process. A run that is still going makes the
- * next tick a no-op; a failing run is logged and the next tick tries again. Other instances need
- * no coordination: the payment claim decides who works on what.
- */
-export function createRecoveryJob(options: {
-  intervalMs: number;
-  run: () => Promise<unknown>;
-  label: string;
-}) {
-  let running = false;
-  let timer: NodeJS.Timeout | undefined;
-
-  async function tick() {
-    if (running) return false;
-    running = true;
-    try {
-      await options.run();
-    } catch (error) {
-      console.error(`${options.label} failed:`, error);
-    } finally {
-      running = false;
-    }
-    return true;
-  }
-
-  return {
-    tick,
-    start() {
-      if (!timer) timer = setInterval(tick, options.intervalMs);
-    },
-    stop() {
-      if (timer) clearInterval(timer);
-      timer = undefined;
-    },
-  };
-}
+export { createRecoveryJob };
 
 /**
  * Starts the background job that retries payments left PENDING by an uncertain charge and refunds
  * left REFUND_PENDING by an uncertain refund. Skipped in tests, which call the processors directly.
+ * The returned handle stops new ticks and waits for a run in progress.
  */
-export function startPaymentRecoveryScheduler() {
+export function startPaymentRecoveryScheduler(): JobHandle {
   if (env.NODE_ENV === "test") {
-    return;
+    return NOOP_JOB;
   }
 
   const job = createRecoveryJob({
@@ -70,4 +36,5 @@ export function startPaymentRecoveryScheduler() {
     },
   });
   job.start();
+  return job;
 }

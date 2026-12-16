@@ -1,5 +1,9 @@
 import prisma from "../src/config/prisma";
 import redis, { connectRedis } from "../src/config/redis";
+import { setStateForTests } from "../src/lifecycle/state";
+
+// the lifecycle starts as "starting"; suites that import the app directly treat it as ready
+setStateForTests("ready");
 
 beforeAll(async () => {
     await connectRedis();

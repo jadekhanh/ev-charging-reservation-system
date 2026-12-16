@@ -1,12 +1,21 @@
+import { assertProductionEnv, assertValidNodeEnv, parseIntInRange, parseTrustProxy } from "./productionConfig";
 import { loadDevEnv } from "./loadDevEnv";
 import { assertSafeTestTargets } from "./testTargets";
 
 // Test: tests/support/loadTestEnv.ts supplies .env.test. Development: .env.local.
 // Production: injected variables only.
+assertValidNodeEnv(process.env.NODE_ENV);
+
 if (process.env.NODE_ENV === "test") {
   assertSafeTestTargets(process.env); // throws before any client is created
 } else {
   loadDevEnv();
+  if (process.env.NODE_ENV === "production") {
+    // fail fast, naming variables and rules only (never values)
+    for (const warning of assertProductionEnv(process.env)) {
+      console.warn(`Configuration warning: ${warning}`);
+    }
+  }
 }
 
 /**
@@ -53,7 +62,7 @@ function parsePositiveInt(name: string, fallback: number): number {
 
 export const env = {
   // use port specified in .env or fallbacks to 5000
-  PORT: process.env.PORT || "5000",
+  PORT: parseIntInRange("PORT", process.env.PORT, 5000, 1, 65535),
   NODE_ENV: process.env.NODE_ENV || "development",
   // the rest are required
   DATABASE_URL: requireEnv("DATABASE_URL"),
@@ -73,4 +82,17 @@ export const env = {
     60,
   ),
   PAYMENT_RECOVERY_BATCH_SIZE: parsePositiveInt("PAYMENT_RECOVERY_BATCH_SIZE", 20),
+  // numeric hop count of trusted proxies, or false (default). See parseTrustProxy.
+  TRUST_PROXY: parseTrustProxy(process.env.TRUST_PROXY),
+  SHUTDOWN_TIMEOUT_MS: parseIntInRange("SHUTDOWN_TIMEOUT_MS", process.env.SHUTDOWN_TIMEOUT_MS, 25000, 1000, 120000),
+  READINESS_TIMEOUT_MS: parseIntInRange("READINESS_TIMEOUT_MS", process.env.READINESS_TIMEOUT_MS, 2000, 100, 30000),
+  REQUEST_TIMEOUT_MS: parseIntInRange("REQUEST_TIMEOUT_MS", process.env.REQUEST_TIMEOUT_MS, 30000, 1000, 600000),
+  HEADERS_TIMEOUT_MS: parseIntInRange("HEADERS_TIMEOUT_MS", process.env.HEADERS_TIMEOUT_MS, 15000, 1000, 600000),
+  KEEP_ALIVE_TIMEOUT_MS: parseIntInRange("KEEP_ALIVE_TIMEOUT_MS", process.env.KEEP_ALIVE_TIMEOUT_MS, 65000, 1000, 600000),
+  AUTH_LOGIN_LIMIT: parseIntInRange("AUTH_LOGIN_LIMIT", process.env.AUTH_LOGIN_LIMIT, 10, 1, 1000000),
+  AUTH_REGISTER_LIMIT: parseIntInRange("AUTH_REGISTER_LIMIT", process.env.AUTH_REGISTER_LIMIT, 10, 1, 1000000),
 };
+
+if (env.HEADERS_TIMEOUT_MS > env.REQUEST_TIMEOUT_MS) {
+  throw new Error("HEADERS_TIMEOUT_MS must not exceed REQUEST_TIMEOUT_MS");
+}

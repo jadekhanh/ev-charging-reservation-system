@@ -476,3 +476,15 @@ To stop backend:
 ```
 Ctrl + C
 ```
+
+## Production configuration and process lifecycle
+
+**Startup validation.** With `NODE_ENV=production` the process refuses to start (listing variable names and rules, never values) unless: `JWT_SECRET` is at least 32 characters with 12 distinct characters, is not a placeholder and does not match the fingerprint list of known-leaked secrets (`src/config/compromisedSecrets.ts`, SHA-256 digests only); `DATABASE_URL`/`REDIS_URL` are well-formed, include the required parts and are not the isolated test targets; `PAYMENT_PROVIDER=mock` is set explicitly and `STRIPE_SECRET_KEY` is unset (real Stripe is not production-ready); scheduler and shutdown settings are within bounds. These checks reject weak and known values only. They cannot prove a secret is strong: generate it randomly (`openssl rand -base64 48`) and keep it in the platform's secret store. `NODE_ENV` must be set for `npm start`.
+
+**Probes.** `GET /healthz` is liveness (no dependency work, 200 in every state). `GET /readyz` is 200 only while the instance is ready and PostgreSQL (`SELECT 1`) and Redis (`PING`) each answer within `READINESS_TIMEOUT_MS`; otherwise 503 (also while starting and draining). Each dependency has at most one outstanding probe operation, which is released only when that operation settles. All other routes answer 503 while starting or draining.
+
+**Shutdown.** SIGTERM/SIGINT mark the instance unready, stop both schedulers (a running tick is awaited), drain HTTP, then close Redis and Prisma and exit 0. A second signal is ignored. After `SHUTDOWN_TIMEOUT_MS` (keep it below the platform's termination grace period) connections are cut and the exit code is 1; abandoned charge/refund attempts are covered by the claim lease and idempotency keys. Fatal errors (`uncaughtException`, `unhandledRejection`, startup failure) run the same shutdown with exit code 1.
+
+**Proxy and rate limits.** `TRUST_PROXY` is off by default and accepts only a hop count (1-10), never `true`, `*`, lists or CIDRs. A hop count is safe only on a controlled network path: every request must pass through exactly that many trusted proxies, and they must overwrite or sanitize `X-Forwarded-For`. If the app is directly reachable, or a proxy appends to a client-supplied header, clients can choose their own rate-limit key; leave it unset in that case. Login (failed attempts, 10 per 15 min per IP) and registration (10 per hour per IP) have stricter limits (`AUTH_LOGIN_LIMIT`, `AUTH_REGISTER_LIMIT`). Limiter state is in memory: it is per instance, so with N instances the effective limit is N times higher and resets on restart. Schedulers may run on every instance; the row-level claims and locks keep that correct.
+
+**Timeouts and pools.** `REQUEST_TIMEOUT_MS`, `HEADERS_TIMEOUT_MS`, `KEEP_ALIVE_TIMEOUT_MS` bound HTTP connections (request timeout covers receiving the request, not handler time). Redis uses a 5s connect timeout, capped reconnect backoff and no offline queue. Size the Prisma pool through the database URL (`connection_limit`, `pool_timeout`, `connect_timeout`) to fit the managed database's connection limit.
