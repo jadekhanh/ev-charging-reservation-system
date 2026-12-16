@@ -500,3 +500,24 @@ Ctrl + C
 **Swagger.** `/api-docs` is on in development and test, off in production unless `ENABLE_SWAGGER=true` (which logs a startup warning). When off, the module is not even loaded.
 
 **Body limit.** JSON bodies are limited to 100 kb. Larger bodies get `413 Request body too large`, malformed JSON `400 Invalid JSON`, unsupported encodings `415`; none echo the body. These were `500` before. Unknown routes answer a fixed `Route not found` (no path or query). The rate limiter now runs before the body is read.
+
+## Release (container images and migrations)
+
+Images: `docker build .` produces the runtime image (last stage, Node 24 on Debian slim, user `node`, `node dist/server.js`, no Prisma CLI, no dev tooling). `--target migrate` produces the migration image (Prisma CLI, schema, migrations). The Prisma engine is platform specific and is generated inside the build stage, so build for the platform you deploy to: native arm64 on Apple Silicon for local work, and an amd64 builder (or `--platform linux/amd64`, emulated and slow) for an amd64 cloud host. `--ignore-scripts` is used for every `npm ci`, which disables all install scripts; the build verifies the generated artifacts (`dist`, the Prisma client and engine) instead, and `scripts/verify-runtime-deps.js` checks the runtime image.
+
+**Platform verification status.** Verified: linux/arm64 only (image build, `scripts/smoke-image.sh run` pass, Node 24 guard suite in a clean `node:24-bookworm-slim` container, isolated integration suite on the host). **Not verified: linux/amd64.** No amd64 image has been built or smoke-tested, so amd64 compatibility (notably the Prisma engine and bcrypt binaries) is unproven. A native amd64 build and a full `scripts/smoke-image.sh run` pass is a **mandatory pre-deployment acceptance criterion**, deferred to Task 07 or Task 08, preferably on a native amd64 runner rather than emulation.
+
+Production Compose: `docker-compose.prod.yml` with an untracked env file (see `.env.production.example`). Secrets are URL-safe hex (`openssl rand -hex 24`) because they are embedded in URLs. Validate with `docker compose -f docker-compose.prod.yml --env-file .env.production config -q`; **never run `config` without `-q`, it prints the resolved secrets.** Values are visible to anyone who can run `docker inspect` on the host (environment variables); the Redis password is kept off the command line but not off the container environment.
+
+Release order (the old application and every other database writer must be stopped before the final backup, because the migration is not assumed backward compatible):
+
+1. Build and tag the images (`APP_IMAGE`, `MIGRATE_IMAGE`); keep the previous tags. Run `scripts/smoke-image.sh run` on a machine with Docker headroom.
+2. Stop the old app and any other writers (`docker compose ... stop app`).
+3. Take the final backup (`pg_dump`; not automated here).
+4. Run the read-only `scripts/preflight-*.sql` for each pending migration; never auto-repair rows.
+5. `docker compose -f docker-compose.prod.yml --env-file .env.production --profile release run --rm migrate` (`... run --rm migrate migrate status` to inspect; the service name is first, then the Prisma command). A second run applies nothing.
+6. Only after the migration succeeded: `docker compose ... up -d app`; check `/readyz` and the logs.
+
+If a migration fails, the app stays stopped. Follow the recovery steps above (`... run --rm migrate migrate resolve --rolled-back <name>` after confirming the state), or restore the backup. Rolling back to an older image is safe only against a schema that image supports: migrations are forward-only, so otherwise restore the backup taken in step 3.
+
+Smoke test: `scripts/smoke-image.sh run` builds both images with per-run tags and runs the flow above on disposable infrastructure (Compose project `ev-charging-smoke`, synthetic secrets, unique tags left in place). It refuses to start if any smoke container, network or volume exists, takes a lock against concurrent runs, compares the resolved Compose configuration and live containers to the generated values exactly, scans every layer of the images and of canary builds for secrets, and removes only resources that verify as its own project. `scripts/smoke-image.sh down` removes a leftover project under the same checks. It never prunes and never removes images.
