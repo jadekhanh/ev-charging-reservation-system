@@ -1,3 +1,5 @@
+import { errorFields, logger } from "../utils/logger";
+
 /**
  * A repeating job whose runs never overlap in this process. A run that is still going makes the
  * next tick a no-op; a failing run is logged and the next tick tries again. Other instances need
@@ -19,7 +21,7 @@ export function createRecoveryJob(options: {
     try {
       await options.run();
     } catch (error) {
-      console.error(`${options.label} failed:`, error);
+      logger.error("job_failed", { label: options.label, ...errorFields(error) });
     }
   }
 

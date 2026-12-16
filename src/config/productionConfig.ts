@@ -53,6 +53,55 @@ export function parseTrustProxy(raw: string | undefined): false | number {
   return hops;
 }
 
+/**
+ * CORS_ORIGINS: comma-separated exact, canonical origins (scheme://host[:port], lowercase, no
+ * path, query, userinfo, default port or wildcard). Production requires https. Errors name the
+ * variable and the rule, never an entry.
+ */
+export function parseCorsOrigins(raw: string | undefined, production: boolean): string[] {
+  if (raw === undefined || raw.trim() === "") return [];
+  const entries = raw.split(",").map((entry) => entry.trim());
+  const fail = (rule: string): never => {
+    throw new Error(`Environment variable CORS_ORIGINS ${rule}`);
+  };
+  if (entries.length > 20) fail("must list at most 20 origins");
+  const origins = new Set<string>();
+  for (const entry of entries) {
+    if (entry === "") fail("must not contain empty entries");
+    if (entry.includes("*")) fail("must not contain wildcards");
+    let url: URL;
+    try {
+      url = new URL(entry);
+    } catch {
+      return fail("must contain only valid origins");
+    }
+    if (url.protocol !== "https:" && !(url.protocol === "http:" && !production)) {
+      fail(production ? "must contain only https:// origins in production" : "must contain only http(s) origins");
+    }
+    if (url.origin !== entry) {
+      fail("must contain canonical origins only (scheme://host[:port], lowercase, no path, query or default port)");
+    }
+    origins.add(url.origin);
+  }
+  return [...origins];
+}
+
+/** ACCESS_LOG: strictly "true" or "false"; unset is on, except in tests (targeted tests opt in). */
+export function parseAccessLog(raw: string | undefined, testMode: boolean): boolean {
+  if (raw === undefined || raw === "") return !testMode;
+  if (raw === "true") return true;
+  if (raw === "false") return false;
+  throw new Error("Environment variable ACCESS_LOG must be 'true' or 'false'");
+}
+
+/** ENABLE_SWAGGER: strictly "true" or "false"; unset is on outside production and off in production. */
+export function parseEnableSwagger(raw: string | undefined, production: boolean): boolean {
+  if (raw === undefined || raw === "") return !production;
+  if (raw === "true") return true;
+  if (raw === "false") return false;
+  throw new Error("Environment variable ENABLE_SWAGGER must be 'true' or 'false'");
+}
+
 const PLACEHOLDER_FRAGMENTS = [
   "changeme",
   "change_me",
@@ -205,6 +254,19 @@ export function checkProductionEnv(source: EnvSource): ProductionCheck {
   }
   if (source.STRIPE_SECRET_KEY) {
     errors.push("STRIPE_SECRET_KEY must not be set in production");
+  }
+
+  try {
+    parseCorsOrigins(source.CORS_ORIGINS, true);
+  } catch (error) {
+    errors.push((error as Error).message.replace("Environment variable ", ""));
+  }
+  try {
+    if (parseEnableSwagger(source.ENABLE_SWAGGER, true)) {
+      warnings.push("ENABLE_SWAGGER=true exposes the API documentation in production");
+    }
+  } catch (error) {
+    errors.push((error as Error).message.replace("Environment variable ", ""));
   }
 
   const bounds: Array<[string, number, number]> = [

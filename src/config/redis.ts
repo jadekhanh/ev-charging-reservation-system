@@ -1,5 +1,6 @@
 import { createClient } from "redis";
 import { env } from "./env";
+import { errorFields, logger } from "../utils/logger";
 
 /**
  * Redis client configuration. TLS follows the URL scheme (rediss://). Commands fail fast while the
@@ -15,7 +16,7 @@ const redis = createClient({
 });
 
 redis.on("error", (error) => {
-    console.error("Redis error:", error);
+    logger.error("redis_error", errorFields(error));
 });
 
 // connect redis client

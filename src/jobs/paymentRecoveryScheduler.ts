@@ -1,5 +1,6 @@
 import { env } from "../config/env";
 import { createRecoveryJob, JobHandle, NOOP_JOB } from "./repeatingJob";
+import { errorFields, logger } from "../utils/logger";
 import { processDuePayments, processDueRefunds } from "../modules/billing/billing.service";
 
 export { createRecoveryJob };
@@ -26,11 +27,9 @@ export function startPaymentRecoveryScheduler(): JobHandle {
       const labels = ["Payment", "Refund"];
       results.forEach((result, i) => {
         if (result.status === "rejected") {
-          console.error(`${labels[i]} recovery failed:`, result.reason);
+          logger.error("job_failed", { label: labels[i], ...errorFields(result.reason) });
         } else if (result.value.exhausted > 0 || result.value.attempted > 0) {
-          console.log(
-            `${labels[i]} recovery: ${result.value.attempted} attempted, ${result.value.failed} failed, ${result.value.exhausted} moved to review`,
-          );
+          logger.info("job_summary", { label: labels[i], count: result.value.attempted });
         }
       });
     },

@@ -93,12 +93,14 @@ describe("server process", () => {
   it("becomes ready, then drains and exits 0 on SIGTERM", async () => {
     const { code, output } = await runServer("SIGTERM");
     expect(code).toBe(0);
-    expect(output).toContain("Shutting down (SIGTERM)");
+    expect(output).toContain('"event":"shutdown_started"');
+    expect(output).toContain('"reason":"SIGTERM"');
   }, 60000);
 
   it("drains and exits 0 on SIGINT", async () => {
     const { code, output } = await runServer("SIGINT");
     expect(code).toBe(0);
-    expect(output).toContain("Shutting down (SIGINT)");
+    expect(output).toContain('"event":"shutdown_started"');
+    expect(output).toContain('"reason":"SIGINT"');
   }, 60000);
 });

@@ -7,6 +7,7 @@ import { UserRole } from "@prisma/client";
 import { z } from "zod";
 import { env } from "../config/env";
 import prisma from "../config/prisma";
+import { errorFields, logger } from "../utils/logger";
 
 /** The only claims the server relies on. A role claim, if present, is ignored. */
 const claimsSchema = z.object({
@@ -22,8 +23,8 @@ function verifiedUserId(token: string): string | null {
         const claims = claimsSchema.safeParse(payload);
         return claims.success ? claims.data.userId : null;
     } catch (error) {
-        // the name only: messages can quote parts of the token
-        console.error("Authentication error:", (error as Error).name);
+        // known name and code only: messages can quote parts of the token
+        logger.warn("auth_error", errorFields(error));
         return null;
     }
 }

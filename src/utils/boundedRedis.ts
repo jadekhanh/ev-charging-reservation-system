@@ -3,6 +3,7 @@
  */
 import redis from "../config/redis";
 import { ApiError } from "./ApiError";
+import { errorFields, logger } from "./logger";
 
 export const REDIS_DEADLINE_MS = 1000;
 
@@ -23,7 +24,7 @@ export async function boundedRedis<T>(command: (client: typeof redis) => Promise
         const client = redis.withCommandOptions({ timeout: REDIS_DEADLINE_MS }) as typeof redis;
         return await Promise.race([command(client), deadline]);
     } catch (error) {
-        console.error("Redis command failed:", error instanceof Error ? error.message : "unknown error");
+        logger.error("redis_command_failed", errorFields(error));
         throw new ApiError(503, "Reservation holds are temporarily unavailable");
     } finally {
         clearTimeout(timer);

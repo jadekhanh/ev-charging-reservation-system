@@ -14,7 +14,7 @@ export interface ShutdownDeps {
   cleanups: Array<() => Promise<unknown>>;
   timeoutMs: number;
   exit: (code: number) => void;
-  log: (message: string) => void;
+  log: (event: "shutdown_started" | "shutdown_ignored" | "shutdown_deadline", reason?: string) => void;
 }
 
 export function createShutdown(deps: ShutdownDeps) {
@@ -29,14 +29,14 @@ export function createShutdown(deps: ShutdownDeps) {
 
   function run(reason: string, exitCode = 0): Promise<void> {
     if (running) {
-      deps.log(`Shutdown already in progress; ignoring ${reason}`);
+      deps.log("shutdown_ignored", reason);
       return running;
     }
-    deps.log(`Shutting down (${reason})`);
+    deps.log("shutdown_started", reason);
     running = (async () => {
       deps.beginDraining();
       const deadline = setTimeout(() => {
-        deps.log("Shutdown deadline exceeded; closing connections and exiting");
+        deps.log("shutdown_deadline");
         try {
           deps.forceCloseConnections();
         } catch {

@@ -116,13 +116,13 @@ describe("startPaymentRecoveryScheduler", () => {
     startPaymentRecoveryScheduler();
     await jest.advanceTimersByTimeAsync(60_000);
     expect(processDueRefunds).toHaveBeenCalledTimes(1);
-    expect(error).toHaveBeenCalledWith("Payment recovery failed:", expect.any(Error));
+    expect(error).toHaveBeenCalledWith(expect.stringContaining('"event":"job_failed","label":"Payment"'));
 
     jest.mocked(processDuePayments).mockResolvedValue({ exhausted: 0, attempted: 0, failed: 0 });
     jest.mocked(processDueRefunds).mockRejectedValue(new Error("synthetic"));
     await jest.advanceTimersByTimeAsync(60_000);
     expect(processDuePayments).toHaveBeenCalledTimes(2);
-    expect(error).toHaveBeenCalledWith("Refund recovery failed:", expect.any(Error));
+    expect(error).toHaveBeenCalledWith(expect.stringContaining('"event":"job_failed","label":"Refund"'));
     mockEnv.NODE_ENV = "test";
   });
 });

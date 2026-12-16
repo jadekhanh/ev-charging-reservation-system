@@ -15,6 +15,7 @@ import { startPaymentRecoveryScheduler } from "./jobs/paymentRecoveryScheduler";
 import { closeHttpServer } from "./lifecycle/httpDrain";
 import { createShutdown } from "./lifecycle/shutdown";
 import { getState, markDraining, markReady } from "./lifecycle/state";
+import { errorFields, logger } from "./utils/logger";
 
 const STARTUP_STEP_TIMEOUT_MS = 15000;
 
@@ -23,12 +24,6 @@ const jobs: JobHandle[] = [];
 
 function draining() {
   return getState() === "draining";
-}
-
-/** Logs only the error name and code: messages from Prisma and body parsers can quote request data. */
-function describe(error: unknown): string {
-  const e = (typeof error === "object" && error !== null ? error : {}) as { name?: unknown; code?: unknown };
-  return `${typeof e.name === "string" ? e.name : typeof error}${typeof e.code === "string" ? ` (${e.code})` : ""}`;
 }
 
 function withTimeout<T>(promise: Promise<T>, label: string): Promise<T> {
@@ -47,7 +42,7 @@ const shutdown = createShutdown({
   cleanups: [closeRedis, () => prisma.$disconnect()],
   timeoutMs: env.SHUTDOWN_TIMEOUT_MS,
   exit: (code) => process.exit(code),
-  log: (message) => console.log(message),
+  log: (event, reason) => logger.info(event, { reason }),
 });
 
 async function startServer() {
@@ -71,16 +66,16 @@ async function startServer() {
       await Promise.all(jobs.map((job) => job.stop()));
       return;
     }
-    console.log(`Server running on ${env.PORT}`);
+    logger.info("server_listening");
   } catch (error) {
     if (draining()) return; // the shutdown in progress owns cleanup and the exit code
-    console.error(`Failed to start server: ${describe(error)}`);
-    void shutdown.run("startup failure", 1);
+    logger.error("server_start_failed", errorFields(error));
+    void shutdown.run("startup_failure", 1);
   }
 }
 
-function fatal(kind: string, error: unknown) {
-  console.error(`${kind}: ${describe(error)}`);
+function fatal(kind: "uncaughtException" | "unhandledRejection", error: unknown) {
+  logger.error("fatal_error", { reason: kind, ...errorFields(error) });
   void shutdown.run(kind, 1);
 }
 

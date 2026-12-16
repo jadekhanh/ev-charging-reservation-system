@@ -1,6 +1,7 @@
 import { env } from "../config/env";
 import { processNoShowReservations } from "../modules/sessions/sessions.service";
 import { createRecoveryJob, JobHandle, NOOP_JOB } from "./repeatingJob";
+import { logger } from "../utils/logger";
 
 /**
  * Start a background job that cancels no-show reservations on an interval. Runs never overlap in
@@ -18,7 +19,7 @@ export function startNoShowScheduler(): JobHandle {
     run: async () => {
       const cancelledReservations = await processNoShowReservations();
       if (cancelledReservations.length > 0) {
-        console.log(`Processed ${cancelledReservations.length} no-show reservation(s)`);
+        logger.info("no_show_processed", { count: cancelledReservations.length });
       }
     },
   });

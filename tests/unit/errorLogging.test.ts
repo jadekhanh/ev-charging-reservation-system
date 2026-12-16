@@ -33,21 +33,24 @@ describe("error logging", () => {
     expect(status).toBe(500);
   });
 
-  it("omits the raw body attached by body-parser on any route", () => {
+  it("answers body-parser errors with a fixed message and logs nothing from the body", () => {
     const error = Object.assign(new SyntaxError(`Unexpected token in ${SECRET}`), {
       type: "entity.parse.failed",
+      status: 400,
       body: `{"password":"${SECRET}`,
     });
 
-    const { logged } = handle(error, "/api/stations");
+    const { logged, status } = handle(error, "/api/stations");
 
     expect(logged).not.toContain(SECRET);
-    expect(logged).toContain("entity.parse.failed");
+    expect(status).toBe(400);
   });
 
-  it("still logs other errors in full", () => {
-    expect(handle(new Error("station lookup failed"), "/api/stations").logged).toContain(
-      "station lookup failed",
-    );
+  it("logs only a known name, code and source for other errors, never the message", () => {
+    const { logged } = handle(new Error("station lookup failed"), "/api/stations");
+
+    expect(logged).toContain('"event":"unhandled_error"');
+    expect(logged).toContain('"errorName":"Error"');
+    expect(logged).not.toContain("station lookup failed");
   });
 });
