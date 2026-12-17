@@ -338,3 +338,32 @@ scan_fs() {
     || { bad "filesystem scan of $image failed"; return 1; }
   [ -z "$out" ] || { bad "unexpected files in $image: $out"; return 1; }
 }
+
+# Docker memory headroom (an estimate, never a guarantee). Needs PROJECT and MIN_HEADROOM_BYTES.
+# Blank lines (zero running containers) are ignored; any other unparsable line fails closed.
+check_memory() {
+  local total used estimated
+  capture total docker info --format '{{.MemTotal}}' || die "could not read Docker memory total"
+  [[ "$total" =~ ^[0-9]+$ ]] || die "could not parse Docker memory total"
+  capture used docker stats --no-stream --format '{{.Name}} {{.MemUsage}}' || die "could not read container memory usage"
+  used="$(awk -v skip="$PROJECT" '
+    function bytes(v,  n, u) {
+      n = v + 0; u = v; sub(/^[0-9.]+/, "", u)
+      if (u == "B") return n
+      if (u == "KiB") return n * 1024
+      if (u == "MiB") return n * 1024 * 1024
+      if (u == "GiB") return n * 1024 * 1024 * 1024
+      if (u == "kB") return n * 1000
+      if (u == "MB") return n * 1000 * 1000
+      if (u == "GB") return n * 1000 * 1000 * 1000
+      return -1
+    }
+    NF == 0 { next }    # no containers: a here-string of empty text is still one blank line
+    index($1, skip) == 1 { next }
+    { b = bytes($2); if (b < 0) bad = 1; else sum += b }
+    END { if (bad) print "ERR"; else printf "%.0f\n", sum }' <<<"$used")" || die "could not parse container memory usage"
+  [[ "$used" =~ ^[0-9]+$ ]] || die "could not parse container memory usage"
+  estimated=$((total - used))
+  [ "$estimated" -ge "$MIN_HEADROOM_BYTES" ] || die "estimated free Docker memory ${estimated} B < ${MIN_HEADROOM_BYTES} B (estimate only)"
+  note "estimated free Docker memory ${estimated} B (estimate, not a guarantee)"
+}

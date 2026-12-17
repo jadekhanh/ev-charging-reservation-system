@@ -2,7 +2,7 @@
 # A tiny stand-in for the docker CLI, driven by files in $FAKE_DIR (a "world"), for infra-free tests
 # of scripts/lib/smoke-guards.sh. Logs every call to $FAKE_DIR/calls. Names listed in $FAKE_DIR/fail
 # make the matching call exit 1: ps inspect network-ls network-inspect volume-ls volume-inspect
-# images save run down rm exec config.
+# images save run down rm exec config info stats.
 #
 # containers: id|name|project|service|config_files|working_dir|probe_label|mounts|networks
 #   mounts "volume:NAME;tmpfs:/tmp;bind:/x;" (trailing ;) and networks "a;b;" are ;-separated
@@ -103,6 +103,8 @@ case "$cmd" in
       *) echo "$label" ;;
     esac
     ;;
+  info) failing info; cat "$D/info" 2>/dev/null ;;
+  stats) failing stats; cat "$D/stats" 2>/dev/null; exit 0 ;;
   images)
     failing images
     tag="${*: -1}"

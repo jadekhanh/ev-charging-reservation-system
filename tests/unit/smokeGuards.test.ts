@@ -627,6 +627,58 @@ describe("scan_fs", () => {
   });
 });
 
+// ---------- memory headroom ----------
+
+describe("check_memory", () => {
+  const GIB = 1024 ** 3;
+  const mem = (info: string, stats: string, w: World = good()) =>
+    run("MIN_HEADROOM_BYTES=$((1536 * 1024 * 1024)); check_memory", w, {}, { info, stats });
+
+  it("passes with zero running containers (empty docker stats output)", () => {
+    const r = mem(`${8 * GIB}\n`, "");
+    expect(r.status).toBe(0);
+    expect(r.stdout).toContain(`estimated free Docker memory ${8 * GIB} B`);
+  });
+
+  it("subtracts valid usage and ignores this project's own containers", () => {
+    const r = mem(`${8 * GIB}\n`, `other 1GiB / 8GiB\nev-charging-smoke-app-1 3GiB / 8GiB\nsvc 512MiB / 8GiB\n`);
+    expect(r.status).toBe(0);
+    expect(r.stdout).toContain(`estimated free Docker memory ${8 * GIB - GIB - 512 * 1024 ** 2} B`);
+  });
+
+  it.each(["other 12.5XiB / 8GiB", "other", "other lots / 8GiB", "other -"])("fails closed on malformed output %j", (line) => {
+    const r = mem(`${8 * GIB}\n`, `${line}\n`);
+    expect(r.status).not.toBe(0);
+    expect(r.stderr).toContain("could not parse container memory usage");
+  });
+
+  it("fails closed when a malformed line follows valid ones", () => {
+    const r = mem(`${8 * GIB}\n`, "a 1GiB / 8GiB\nb ??? / 8GiB\n");
+    expect(r.status).not.toBe(0);
+  });
+
+  it("fails when docker stats fails", () => {
+    const r = mem(`${8 * GIB}\n`, "", withFail("stats"));
+    expect(r.status).not.toBe(0);
+    expect(r.stderr).toContain("could not read container memory usage");
+  });
+
+  it("fails when docker info fails or reports a non-number", () => {
+    expect(mem("", "", withFail("info")).stderr).toContain("could not read Docker memory total");
+    const r = mem("lots\n", "");
+    expect(r.status).not.toBe(0);
+    expect(r.stderr).toContain("could not parse Docker memory total");
+  });
+
+  it("fails with insufficient headroom, at the unchanged 1.5 GiB threshold", () => {
+    const low = mem(`${2 * GIB}\n`, "a 1GiB / 2GiB\n");
+    expect(low.status).not.toBe(0);
+    expect(low.stderr).toContain("estimated free Docker memory");
+    expect(mem(`${1.5 * GIB}\n`, "").status).toBe(0);
+    expect(mem(`${1.5 * GIB - 1}\n`, "").status).not.toBe(0);
+  });
+});
+
 // ---------- static rules for the scripts ----------
 
 describe("smoke script rules", () => {
