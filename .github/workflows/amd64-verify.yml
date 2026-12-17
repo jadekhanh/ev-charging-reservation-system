@@ -1,23 +1,16 @@
 # Native linux/amd64 verification of the container images (Task 07, Step 7.A).
 # Read-only: no secrets, no AWS credentials, no deployment. One attempt per run, no retries.
 #
-# Triggers
-# - workflow_dispatch: GitHub only offers it for workflow files on the default branch.
-# - push, restricted to this branch AND to the listed paths (this file, the smoke script and its
-#   library, their unit test and the fake docker): TEMPORARY. It runs on EVERY matching push, not
-#   once. Remove this `push:` block once the verification has been recorded.
+# Trigger: workflow_dispatch only. GitHub offers it only for workflow files on the default branch,
+# so this workflow can be dispatched once it is merged. The temporary push trigger was removed after
+# the verification was recorded (run 49954728326 on 3eb7554).
+#
+# Maintenance backlog (non-blocking): GitHub warns that the pinned actions (checkout, setup-node,
+# upload-artifact @v4) run on Node 20, which is deprecated. Upgrading them is deferred.
 name: amd64-verify
 
 on:
   workflow_dispatch:
-  push:
-    branches: [feature/cloud-deployment]
-    paths:
-      - ".github/workflows/amd64-verify.yml"
-      - "scripts/smoke-image.sh"
-      - "scripts/lib/smoke-guards.sh"
-      - "tests/unit/smokeGuards.test.ts"
-      - "tests/unit/support/fakebin/docker"
 
 permissions:
   contents: read
