@@ -11,10 +11,11 @@
 # Rules: no automatic retries (AWS action retry is disabled), no overwrite and no deletion of an
 # existing ECR tag, no cleanup of partial results. A person decides after a partial publish.
 #
-# TEMPORARY TRIGGER: the push trigger below is restricted to the branch and to this exact file so
-# that the workflow can run before it exists on the default branch (workflow_dispatch needs it
-# there). A push publishes nothing by itself: the publish job waits for the environment reviewer.
-# Remove the push trigger after the first successful publish (with its own approval).
+# TRIGGER: workflow_dispatch only. The temporary push trigger (branch feature/cloud-deployment, this
+# exact file) was used for the one publishing run 49999565170 (commit 4a44744) and then removed.
+# GitHub offers workflow_dispatch only for workflow files on the default branch, so this workflow
+# cannot be started again until the file is there. The publish job always waits for the
+# environment reviewer.
 #
 # Requires the GitHub environment ev-temp-aws to define the variable AWS_ROLE_ARN (not a secret).
 # This is a PUBLIC repository: job logs and artifacts are public. The account ID, registry host and
@@ -27,11 +28,6 @@
 name: publish-images
 
 on:
-  push:
-    branches:
-      - feature/cloud-deployment
-    paths:
-      - .github/workflows/publish-images.yml
   workflow_dispatch:
 
 permissions:
