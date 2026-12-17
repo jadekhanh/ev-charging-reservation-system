@@ -1,0 +1,480 @@
+# Publish the smoke-tested linux/amd64 images to ECR (Task 07, Step 7.E).
+#
+# Two jobs, deliberately separate:
+#   verify   no environment, no id-token, no AWS access. Runs repository code (guard suite, image
+#            smoke test), then saves the exact images the smoke test ran. Nothing here can obtain
+#            AWS credentials.
+#   publish  protected environment ev-temp-aws (required reviewer, branch rule). Never builds and
+#            never checks out the repository: it loads the saved archive, checks its hash and image
+#            IDs, assumes ev-temp-gha-publish through OIDC (no stored AWS keys) and pushes.
+#
+# Rules: no automatic retries (AWS action retry is disabled), no overwrite and no deletion of an
+# existing ECR tag, no cleanup of partial results. A person decides after a partial publish.
+#
+# TEMPORARY TRIGGER: the push trigger below is restricted to the branch and to this exact file so
+# that the workflow can run before it exists on the default branch (workflow_dispatch needs it
+# there). A push publishes nothing by itself: the publish job waits for the environment reviewer.
+# Remove the push trigger after the first successful publish (with its own approval).
+#
+# Requires the GitHub environment ev-temp-aws to define the variable AWS_ROLE_ARN (not a secret).
+# This is a PUBLIC repository: job logs and artifacts are public. The account ID, registry host and
+# role ARN are never printed or written to an artifact, and no workflow step logs credentials.
+#
+# Maintenance backlog (non-blocking, same as amd64-verify.yml): the pinned v4 actions run on the
+# deprecated Node 20 runtime. They are pinned by full commit SHA (resolved from the upstream
+# repositories on 2026-12-17: checkout v4.4.0, setup-node v4.4.0, upload-artifact v4.6.2,
+# download-artifact v4.3.0, configure-aws-credentials v4.3.1).
+name: publish-images
+
+on:
+  push:
+    branches:
+      - feature/cloud-deployment
+    paths:
+      - .github/workflows/publish-images.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-images
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: us-east-1
+  ECR_REPOSITORY: ev-temp-evcharging
+  EXPECTED_ROLE_NAME: ev-temp-gha-publish
+
+jobs:
+  verify:
+    if: github.repository == 'jadekhanh/ev-charging-reservation-system' && github.ref == 'refs/heads/feature/cloud-deployment'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash # bash -e -o pipefail
+    outputs:
+      sha: ${{ steps.export.outputs.sha }}
+      archive_sha256: ${{ steps.export.outputs.archive_sha256 }}
+      api_id: ${{ steps.export.outputs.api_id }}
+      migrate_id: ${{ steps.export.outputs.migrate_id }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "24"
+
+      - name: Preflight (platform, tools, environment; fails closed)
+        run: |
+          fail() { echo "::error::$*"; exit 1; }
+          [ "$(uname -m)" = "x86_64" ] || fail "not a native amd64 runner"
+          case "$(node -v)" in v24.*) ;; *) fail "Node 24 required, got $(node -v)" ;; esac
+          for t in docker openssl python3 curl git rsync awk tar gzip sha256sum; do
+            command -v "$t" >/dev/null || fail "missing tool: $t"
+          done
+          docker info >/dev/null 2>&1 || fail "cannot talk to the Docker daemon"
+          docker compose version >/dev/null 2>&1 || fail "docker compose plugin not available"
+          server="$(docker version --format '{{.Server.Version}} {{.Server.Os}}/{{.Server.Arch}}')" || fail "docker version failed"
+          case "$server" in *linux/amd64) ;; *) fail "Docker server is not linux/amd64: $server" ;; esac
+          echo "arch: $(uname -m); node: $(node -v); docker server: $server"
+          # the smoke script refuses inherited Compose/credential variables
+          for v in JWT_SECRET POSTGRES_USER POSTGRES_PASSWORD POSTGRES_DB REDIS_PASSWORD APP_BIND APP_PORT APP_IMAGE MIGRATE_IMAGE ENABLE_SWAGGER CORS_ORIGINS TRUST_PROXY DOCKER_DEFAULT_PLATFORM; do
+            [ -z "$(printenv "$v" || true)" ] || fail "unexpected variable set: $v"
+          done
+          names="$(compgen -e)" || fail "could not list environment variable names"
+          case "$names" in *COMPOSE_*) fail "unexpected COMPOSE_* variable" ;; esac
+          case "$names" in *AWS_ACCESS_KEY*|*AWS_SECRET*|*AWS_SESSION*) fail "AWS credentials must not exist in the verify job" ;; esac
+          case "${TMPDIR:-/tmp}" in /tmp|/tmp/*) ;; *) fail "unexpected TMPDIR" ;; esac
+          [ -z "$(docker ps -aq --filter name=ev-charging-smoke)" ] || fail "pre-existing smoke containers"
+          [ -z "$(docker network ls -q --filter name=ev-charging-smoke)" ] || fail "pre-existing smoke networks"
+          [ -z "$(docker volume ls -q --filter name=ev-charging-smoke)" ] || fail "pre-existing smoke volumes"
+          [ -z "$(docker image ls -q 'ev-charging-api')$(docker image ls -q 'ev-charging-migrate')" ] || fail "pre-existing ev-charging images"
+
+      - name: Install locked dependencies
+        run: |
+          npm ci --ignore-scripts
+          npx prisma generate
+          npm rebuild bcrypt
+          node -e 'require("bcrypt").hashSync("x",4); require("@prisma/client"); console.log("bcrypt and Prisma client load on", process.arch)'
+
+      - name: Guard suite (serial)
+        timeout-minutes: 12
+        run: npx jest --config jest.guard.config.ts --runInBand --ci
+
+      # One attempt. On success the script leaves its two per-run tags in place (smoke-image.sh);
+      # those exact images are what is exported below.
+      - name: Image smoke test (amd64, single attempt)
+        timeout-minutes: 30
+        run: scripts/smoke-image.sh run
+
+      - name: Verify smoke cleanup (fails closed)
+        run: |
+          fail() { echo "::error::$*"; exit 1; }
+          ids="$(docker ps -aq --filter name=ev-charging-smoke)" || fail "docker ps failed; cleanup cannot be verified"
+          nets="$(docker network ls -q --filter name=ev-charging-smoke)" || fail "docker network ls failed; cleanup cannot be verified"
+          vols="$(docker volume ls -q --filter name=ev-charging-smoke)" || fail "docker volume ls failed; cleanup cannot be verified"
+          [ -z "$ids$nets$vols" ] || fail "smoke resources left behind"
+          [ ! -e "${TMPDIR:-/tmp}/ev-charging-smoke.lock" ] || fail "smoke lock left behind"
+          echo "no smoke containers, networks, volumes or lock left"
+
+      # Saves exactly the two images the smoke test ran, scans the saved archive for credential-like
+      # paths, and stages ONLY the archive and a metadata file (no logs, no environment, no account data).
+      - name: Export the smoke-tested images
+        id: export
+        env:
+          COMMIT_SHA: ${{ github.sha }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          fail() { echo "::error::$*"; exit 1; }
+          pick() { # repository -> the single smoke tag of that repository, or fail
+            local found n
+            found="$(docker image ls --format '{{.Repository}}:{{.Tag}}' | grep -E "^$1:smoke-[0-9a-f]{8}\$" || true)"
+            n="$(printf '%s' "$found" | grep -c . || true)"
+            [ "$n" = 1 ] || fail "expected exactly one $1:smoke-* image, found $n"
+            printf '%s' "$found"
+          }
+          api="$(pick ev-charging-api)"; mig="$(pick ev-charging-migrate)"
+          [ "${api#*:smoke-}" = "${mig#*:smoke-}" ] || fail "the two smoke images are from different runs"
+          inspect() { docker image inspect -f "$2" "$1" || fail "could not inspect $1"; }
+          [ "$(inspect "$api" '{{.Os}}/{{.Architecture}}')" = "linux/amd64" ] || fail "$api is not linux/amd64"
+          [ "$(inspect "$mig" '{{.Os}}/{{.Architecture}}')" = "linux/amd64" ] || fail "$mig is not linux/amd64"
+          api_id="$(inspect "$api" '{{.Id}}')"; mig_id="$(inspect "$mig" '{{.Id}}')"
+          case "$api_id$mig_id" in *sha256:*sha256:*) ;; *) fail "unexpected image IDs" ;; esac
+          [ "$api_id" != "$mig_id" ] || fail "runtime and migrate images are identical"
+
+          STAGE="$RUNNER_TEMP/publish-stage"; rm -rf "$STAGE"; mkdir -p "$STAGE"
+          docker save -o "$RUNNER_TEMP/images.tar" "$api" "$mig" || fail "docker save failed"
+
+          # defence in depth on the exact archive: credential-like paths (the same list the smoke
+          # canary check uses). The pattern is a random token that cannot occur, so this is a path scan.
+          printf 'NOPATTERN_%s\n' "$(openssl rand -hex 16)" >"$RUNNER_TEMP/scan-patterns.txt" || fail "could not write the scan patterns"
+          set +e
+          python3 -I scripts/lib/scan_image_archive.py "$RUNNER_TEMP/scan-patterns.txt" \
+            app/.env app/.env.local app/.env.production app/prisma/.env app/.npmrc app/secrets.pem app/src/config/leak.key \
+            <"$RUNNER_TEMP/images.tar"
+          scan_rc=$?
+          set -e
+          [ "$scan_rc" = 0 ] || fail "archive scan did not pass (exit $scan_rc)"
+          rm -f "$RUNNER_TEMP/scan-patterns.txt"
+
+          gzip -n -6 -c "$RUNNER_TEMP/images.tar" >"$STAGE/images.tar.gz" || fail "gzip failed"
+          rm -f "$RUNNER_TEMP/images.tar"
+          archive_sha="$(sha256sum "$STAGE/images.tar.gz" | cut -d' ' -f1)"
+          [ "${#archive_sha}" = 64 ] || fail "could not hash the archive"
+
+          API_REF="$api" MIG_REF="$mig" API_ID="$api_id" MIG_ID="$mig_id" ARCHIVE_SHA="$archive_sha" STAGE="$STAGE" \
+          python3 -I - <<'PY' || fail "could not write the metadata"
+          import json, os
+          meta = {
+              "commit": os.environ["COMMIT_SHA"],
+              "run_id": os.environ["RUN_ID"],
+              "run_attempt": os.environ["RUN_ATTEMPT"],
+              "archive_sha256": os.environ["ARCHIVE_SHA"],
+              "platform": "linux/amd64",
+              "images": {
+                  "api": {"local_ref": os.environ["API_REF"], "image_id": os.environ["API_ID"]},
+                  "migrate": {"local_ref": os.environ["MIG_REF"], "image_id": os.environ["MIG_ID"]},
+              },
+          }
+          with open(os.path.join(os.environ["STAGE"], "metadata.json"), "w") as f:
+              json.dump(meta, f, indent=2, sort_keys=True)
+              f.write("\n")
+          PY
+
+          [ "$(ls -A "$STAGE" | sort | tr '\n' ' ')" = "images.tar.gz metadata.json " ] || fail "unexpected files staged for upload"
+          {
+            echo "sha=$COMMIT_SHA"
+            echo "archive_sha256=$archive_sha"
+            echo "api_id=$api_id"
+            echo "migrate_id=$mig_id"
+          } >>"$GITHUB_OUTPUT"
+          echo "exported $api ($api_id) and $mig ($mig_id); archive sha256 $archive_sha"
+          ls -l "$STAGE"
+
+      # The archive and metadata only. Retained one day; public repositories expose artifacts publicly.
+      - name: Upload the verified images
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: verified-images
+          path: ${{ runner.temp }}/publish-stage
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+  publish:
+    needs: verify
+    if: github.repository == 'jadekhanh/ev-charging-reservation-system' && github.ref == 'refs/heads/feature/cloud-deployment'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    environment: ev-temp-aws
+    permissions:
+      contents: read
+      id-token: write # needed only to request the OIDC token for the AWS role
+    defaults:
+      run:
+        shell: bash # bash -e -o pipefail
+    env:
+      EXPECTED_SHA: ${{ needs.verify.outputs.sha }}
+      EXPECTED_ARCHIVE_SHA256: ${{ needs.verify.outputs.archive_sha256 }}
+      EXPECTED_API_ID: ${{ needs.verify.outputs.api_id }}
+      EXPECTED_MIGRATE_ID: ${{ needs.verify.outputs.migrate_id }}
+      AWS_ROLE_ARN: ${{ vars.AWS_ROLE_ARN }}
+    steps:
+      - name: Preflight and helper library
+        run: |
+          fail() { echo "::error::$*"; exit 1; }
+          [ "$(uname -m)" = "x86_64" ] || fail "not a native amd64 runner"
+          for t in docker aws python3 sha256sum gzip; do command -v "$t" >/dev/null || fail "missing tool: $t"; done
+          [ "$GITHUB_SHA" = "$EXPECTED_SHA" ] || fail "this job's commit differs from the verified commit"
+          for v in EXPECTED_ARCHIVE_SHA256 EXPECTED_API_ID EXPECTED_MIGRATE_ID; do [ -n "$(printenv "$v")" ] || fail "missing verified output $v"; done
+          # the role ARN comes from the environment variable; it must be exactly our publish role
+          [ -n "$AWS_ROLE_ARN" ] || fail "environment variable AWS_ROLE_ARN is not set on ev-temp-aws"
+          if ! printf '%s' "$AWS_ROLE_ARN" | grep -Eq "^arn:aws:iam::[0-9]{12}:role/${EXPECTED_ROLE_NAME}\$"; then
+            fail "AWS_ROLE_ARN is not the expected ${EXPECTED_ROLE_NAME} role ARN"
+          fi
+          ACCT="$(printf '%s' "$AWS_ROLE_ARN" | cut -d: -f5)"
+          REGISTRY="${ACCT}.dkr.ecr.${AWS_REGION}.amazonaws.com"
+          echo "::add-mask::$ACCT"
+          echo "::add-mask::$REGISTRY"
+          {
+            echo "ACCT=$ACCT"
+            echo "REGISTRY=$REGISTRY"
+            echo "OUT_DIR=$RUNNER_TEMP/out"
+            echo "SESSION_NAME=publish-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          } >>"$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/out"
+
+          # helper library shared by the later steps (no secrets; error text from aws is never echoed)
+          cat >"$RUNNER_TEMP/ecr-lib.sh" <<'LIB'
+          ecr_err_code() { sed -n 's/.*An error occurred (\([A-Za-z0-9_.]*\)).*/\1/p' | head -n 1; }
+          # tag_state TAG -> "ABSENT" | "PRESENT sha256:<digest>" (exit 0), or "ERROR <code>" (exit 1).
+          # Only ImageNotFoundException means absent; denial, network, throttling, a missing
+          # repository or anything unexpected is an error and the caller must stop.
+          tag_state() {
+            local tag="$1" out err rc code
+            err="$(mktemp)" || { echo "ERROR no-temp-file"; return 1; }
+            out="$(aws ecr describe-images --repository-name "$ECR_REPOSITORY" --image-ids "imageTag=$tag" \
+                    --query 'imageDetails[0].imageDigest' --output text 2>"$err")"; rc=$?
+            if [ "$rc" -eq 0 ]; then
+              rm -f "$err"
+              case "$out" in
+                sha256:????????????????????????????????????????????????????????????????) echo "PRESENT $out"; return 0 ;;
+                *) echo "ERROR unexpected-output"; return 1 ;;
+              esac
+            fi
+            code="$(ecr_err_code <"$err")"; rm -f "$err"
+            if [ "$code" = "ImageNotFoundException" ]; then echo "ABSENT"; return 0; fi
+            echo "ERROR ${code:-unknown}"; return 1
+          }
+          # remote_config_digest DIGEST -> the config blob digest of that manifest in ECR (fails closed)
+          remote_config_digest() {
+            aws ecr batch-get-image --repository-name "$ECR_REPOSITORY" --image-ids "imageDigest=$1" \
+              --accepted-media-types application/vnd.docker.distribution.manifest.v2+json application/vnd.oci.image.manifest.v1+json \
+              --query 'images[0].imageManifest' --output text 2>/dev/null \
+              | python3 -I -c 'import json,re,sys; d=json.loads(sys.stdin.read())["config"]["digest"]; assert re.fullmatch(r"sha256:[0-9a-f]{64}", d); print(d)'
+          }
+          LIB
+          echo "preflight ok for commit $GITHUB_SHA (account ID masked)"
+
+      - name: Download the verified images
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: verified-images
+          path: ${{ runner.temp }}/in
+
+      - name: Check the artifact and load the images (no rebuild)
+        run: |
+          fail() { echo "::error::$*"; exit 1; }
+          IN="$RUNNER_TEMP/in"
+          [ "$(ls -A "$IN" | sort | tr '\n' ' ')" = "images.tar.gz metadata.json " ] || fail "artifact must contain exactly images.tar.gz and metadata.json"
+          actual="$(sha256sum "$IN/images.tar.gz" | cut -d' ' -f1)"
+          [ "$actual" = "$EXPECTED_ARCHIVE_SHA256" ] || fail "archive hash differs from the verify job's hash"
+          cat >"$RUNNER_TEMP/check_metadata.py" <<'PY'
+          import json, os, re
+          m = json.load(open(os.path.join(os.environ["IN"], "metadata.json")))
+          assert set(m) == {"commit", "run_id", "run_attempt", "archive_sha256", "platform", "images"}, "unexpected metadata keys"
+          assert m["commit"] == os.environ["EXPECTED_SHA"], "metadata commit differs"
+          assert m["archive_sha256"] == os.environ["EXPECTED_ARCHIVE_SHA256"], "metadata archive hash differs"
+          assert m["platform"] == "linux/amd64"
+          assert m["images"]["api"]["image_id"] == os.environ["EXPECTED_API_ID"], "api image id differs"
+          assert m["images"]["migrate"]["image_id"] == os.environ["EXPECTED_MIGRATE_ID"], "migrate image id differs"
+          for k, prefix in (("api", "ev-charging-api"), ("migrate", "ev-charging-migrate")):
+              assert re.fullmatch(prefix + r":smoke-[0-9a-f]{8}", m["images"][k]["local_ref"]), "unexpected local ref"
+          print(m["images"]["api"]["local_ref"], m["images"]["migrate"]["local_ref"])
+          PY
+          refs="$(IN="$IN" python3 -I "$RUNNER_TEMP/check_metadata.py")" || fail "metadata check failed"
+          read -r api_ref mig_ref <<<"$refs"
+          gunzip -c "$IN/images.tar.gz" | docker load >/dev/null || fail "docker load failed"
+          for pair in "$api_ref|$EXPECTED_API_ID" "$mig_ref|$EXPECTED_MIGRATE_ID"; do
+            ref="${pair%%|*}"; want="${pair##*|}"
+            [ "$(docker image inspect -f '{{.Id}}' "$ref")" = "$want" ] || fail "loaded image ID differs from the verified ID for $ref"
+            [ "$(docker image inspect -f '{{.Os}}/{{.Architecture}}' "$ref")" = "linux/amd64" ] || fail "$ref is not linux/amd64"
+          done
+          { echo "API_REF=$api_ref"; echo "MIGRATE_REF=$mig_ref"; } >>"$GITHUB_ENV"
+          echo "loaded the verified images; IDs and architecture match the verify job"
+
+      # No retries: a failed assumption stops the job.
+      - name: Assume the publish role (OIDC, temporary credentials)
+        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4.3.1
+        timeout-minutes: 5
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: us-east-1
+          role-duration-seconds: 1800
+          role-session-name: publish-${{ github.run_id }}-${{ github.run_attempt }}
+          mask-aws-account-id: "true"
+          disable-retry: "true"
+          role-skip-session-tagging: "true"
+
+      - name: Verify the assumed identity
+        run: |
+          fail() { echo "::error::$*"; exit 1; }
+          arn="$(aws sts get-caller-identity --query Arn --output text)" || fail "sts get-caller-identity failed"
+          [ "$arn" = "arn:aws:sts::${ACCT}:assumed-role/${EXPECTED_ROLE_NAME}/${SESSION_NAME}" ] || fail "unexpected AWS identity (expected the ${EXPECTED_ROLE_NAME} session)"
+          [ "$AWS_REGION" = "us-east-1" ] || fail "unexpected region"
+          touch "$RUNNER_TEMP/aws-ready"
+          echo "identity ok: assumed-role/${EXPECTED_ROLE_NAME} (account ID masked)"
+
+      # Both destination tags are checked BEFORE either image is pushed. An existing tag is never
+      # overwritten or deleted: it is accepted only if its config digest equals the verified image's ID
+      # (a re-run after a partial publish); anything else stops the job.
+      - name: Preflight both destination tags
+        run: |
+          fail() { echo "::error::$*"; exit 1; }
+          . "$RUNNER_TEMP/ecr-lib.sh"
+          api_tag="api-$GITHUB_SHA"; mig_tag="migrate-$GITHUB_SHA"
+          [ "${#api_tag}" = 44 ] && [ "${#mig_tag}" = 48 ] || fail "unexpected tag lengths"
+          s_api="$(tag_state "$api_tag")" || fail "cannot determine the state of $api_tag: $s_api"
+          s_mig="$(tag_state "$mig_tag")" || fail "cannot determine the state of $mig_tag: $s_mig"
+          check_existing() { # name tag state local_id
+            local name="$1" tag="$2" st="$3" lid="$4" digest cfg
+            case "$st" in
+              ABSENT) echo "$name: $tag absent, will push"; return 0 ;;
+              PRESENT\ sha256:*)
+                digest="${st#PRESENT }"
+                cfg="$(remote_config_digest "$digest")" || fail "$name: $tag exists but its manifest could not be read; not overwriting"
+                [ "$cfg" = "$lid" ] || fail "$name: $tag already exists with DIFFERENT content; not overwriting, not deleting"
+                echo "$name: $tag already published with identical content ($digest); will not push again"
+                return 0 ;;
+              *) fail "$name: unexpected tag state" ;;
+            esac
+          }
+          check_existing api "$api_tag" "$s_api" "$EXPECTED_API_ID"
+          check_existing migrate "$mig_tag" "$s_mig" "$EXPECTED_MIGRATE_ID"
+          { echo "API_TAG=$api_tag"; echo "MIGRATE_TAG=$mig_tag"; echo "API_STATE=$s_api"; echo "MIGRATE_STATE=$s_mig"; } >>"$GITHUB_ENV"
+
+      # migrate first, then api; stops at the first failure and never retries. Each image's result is
+      # written as soon as it is known so a failure of the second push still reports the first.
+      - name: Push the images
+        timeout-minutes: 15
+        run: |
+          fail() { echo "::error::$*"; exit 1; }
+          . "$RUNNER_TEMP/ecr-lib.sh"
+          aws ecr get-login-password --region "$AWS_REGION" | docker login --username AWS --password-stdin "$REGISTRY" >/dev/null 2>&1 \
+            || fail "docker login to ECR failed"
+          push_one() { # name local_ref tag prior_state
+            local name="$1" ref="$2" tag="$3" prior="$4" remote log pushed st digest
+            if [ "$prior" != "ABSENT" ]; then
+              echo "$name: already published, skipping"
+              printf 'status=already-published\ndigest=%s\n' "${prior#PRESENT }" >"$OUT_DIR/result-$name.txt"
+              return 0
+            fi
+            remote="$REGISTRY/$ECR_REPOSITORY:$tag"
+            docker tag "$ref" "$remote" || { printf 'status=failed\nstep=tag\n' >"$OUT_DIR/result-$name.txt"; return 1; }
+            log="$RUNNER_TEMP/push-$name.log"
+            if ! docker push "$remote" >"$log" 2>&1; then
+              printf 'status=failed\nstep=push\n' >"$OUT_DIR/result-$name.txt"
+              echo "$name: docker push FAILED (log withheld: it can contain registry details)"
+              return 1
+            fi
+            pushed="$(sed -n 's/.*digest: \(sha256:[0-9a-f]\{64\}\).*/\1/p' "$log" | tail -n 1)"
+            st="$(tag_state "$tag")" || { printf 'status=unverified\nstep=read-back\n' >"$OUT_DIR/result-$name.txt"; echo "$name: pushed but cannot read back: $st"; return 1; }
+            case "$st" in PRESENT\ sha256:*) digest="${st#PRESENT }" ;; *) printf 'status=unverified\nstep=absent-after-push\n' >"$OUT_DIR/result-$name.txt"; return 1 ;; esac
+            if [ -z "$pushed" ] || [ "$pushed" != "$digest" ]; then
+              printf 'status=unverified\nstep=digest-mismatch\ndigest=%s\n' "$digest" >"$OUT_DIR/result-$name.txt"
+              echo "$name: digest printed by docker push differs from ECR"
+              return 1
+            fi
+            printf 'status=pushed\ndigest=%s\n' "$digest" >"$OUT_DIR/result-$name.txt"
+            echo "$name: pushed $tag -> $digest"
+          }
+          push_one migrate "$MIGRATE_REF" "$MIGRATE_TAG" "$MIGRATE_STATE" || exit 1
+          push_one api "$API_REF" "$API_TAG" "$API_STATE" || exit 1
+
+      - name: Docker logout
+        if: always()
+        run: docker logout "$REGISTRY" >/dev/null 2>&1 || true
+
+      # Always runs. Reports what actually exists in ECR (read-only) and writes the digests record.
+      - name: Report the registry state (also after a partial failure)
+        id: report
+        if: always()
+        run: |
+          . "$RUNNER_TEMP/ecr-lib.sh"
+          reached=no; [ -e "$RUNNER_TEMP/aws-ready" ] && reached=yes
+          for pair in "migrate|migrate-$GITHUB_SHA" "api|api-$GITHUB_SHA"; do
+            name="${pair%%|*}"; tag="${pair##*|}"
+            if [ "$reached" = yes ]; then st="$(tag_state "$tag" || true)"; else st="NOT-CHECKED (AWS credentials were never obtained; nothing was pushed)"; fi
+            printf '%s\n' "$st" >"$OUT_DIR/state-$name.txt"
+          done
+          OUT_DIR="$OUT_DIR" COMMIT="$GITHUB_SHA" RUN_ID="$GITHUB_RUN_ID" REPO_NAME="$ECR_REPOSITORY" python3 -I - <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          import json, os, re
+          out = os.environ["OUT_DIR"]
+          def read(p):
+              try:
+                  return open(os.path.join(out, p)).read().strip()
+              except OSError:
+                  return ""
+          images = {}
+          for name in ("migrate", "api"):
+              state = read("state-%s.txt" % name)
+              res = dict(l.split("=", 1) for l in read("result-%s.txt" % name).splitlines() if "=" in l)
+              m = re.fullmatch(r"PRESENT (sha256:[0-9a-f]{64})", state)
+              images[name] = {
+                  "tag": "%s-%s" % (name, os.environ["COMMIT"]),
+                  "registry_state": "PRESENT" if m else state.split(" ")[0] if state else "UNKNOWN",
+                  "digest": m.group(1) if m else None,
+                  "this_run": res.get("status", "not-attempted"),
+              }
+          rec = {"commit": os.environ["COMMIT"], "run_id": os.environ["RUN_ID"], "repository": os.environ["REPO_NAME"], "images": images}
+          with open(os.path.join(out, "image-digests.json"), "w") as f:
+              json.dump(rec, f, indent=2, sort_keys=True); f.write("\n")
+          print("### Published images (repository %s, commit %s)" % (rec["repository"], rec["commit"][:12]))
+          print("| image | tag | registry state | this run | digest |")
+          print("|---|---|---|---|---|")
+          for n, i in images.items():
+              print("| %s | `%s` | %s | %s | `%s` |" % (n, i["tag"], i["registry_state"], i["this_run"], i["digest"] or "-"))
+          print("\nDeploy by digest: `%s@<digest>`. No registry host or account ID is recorded here." % rec["repository"])
+          PY
+
+      - name: Upload the digests record
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: image-digests
+          path: ${{ runner.temp }}/out/image-digests.json
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: Verdict
+        if: always()
+        env:
+          PUSH: ${{ steps.report.outcome }}
+        run: |
+          fail() { echo "::error::$*"; exit 1; }
+          [ -s "$OUT_DIR/image-digests.json" ] || fail "no digests record; publishing NOT established"
+          python3 -I - "$OUT_DIR/image-digests.json" <<'PY' || fail "publishing NOT established: see the summary for what exists in ECR (nothing was deleted or overwritten)"
+          import json, sys
+          r = json.load(open(sys.argv[1]))
+          ok = all(i["registry_state"] == "PRESENT" and i["digest"] and i["this_run"] in ("pushed", "already-published") for i in r["images"].values())
+          sys.exit(0 if ok else 1)
+          PY
+          echo "both images are in ECR; digests are in the job summary and the image-digests artifact"
