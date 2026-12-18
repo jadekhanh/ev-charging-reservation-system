@@ -13,7 +13,7 @@ import request from "supertest";
 import app from "../src/app";
 import { env } from "../src/config/env";
 import prisma from "../src/config/prisma";
-import redis from "../src/config/redis";
+import { resetState } from "./support/resetState";
 
 /**
  * Creates fake JWT token for testing protected routes
@@ -122,15 +122,7 @@ async function createConfirmedReservation(
 describe("Sessions API", () => {
   // before each test, delete all notifications, payments, sessions, pricing rules, reservations, chargers, stations, and users
   beforeEach(async () => {
-    await redis.flushDb();
-    await prisma.notification.deleteMany();
-    await prisma.payment.deleteMany();
-    await prisma.chargingSession.deleteMany();
-    await prisma.pricingRule.deleteMany();
-    await prisma.reservation.deleteMany();
-    await prisma.charger.deleteMany();
-    await prisma.station.deleteMany();
-    await prisma.user.deleteMany();
+    await resetState();
   });
 
   it("should check in to a confirmed reservation", async () => {

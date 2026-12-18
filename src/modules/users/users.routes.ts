@@ -1,5 +1,6 @@
 /**
- * Users routes creates router for users module
+ * Users routes creates router for users module.
+ * No allowRole here: users.service.ts authorizes with the role stored in the database.
  */
 import {Router} from "express"
 import {
@@ -12,10 +13,9 @@ import {
 import {
     getReservationsByUserIdController,
 } from "../reservations/reservations.controller";
-import { requireAuth, allowRole } from "../../middleware/auth.middleware";
+import { requireAuth } from "../../middleware/auth.middleware";
 import { validateRequest } from "../../middleware/validateRequest.middleware";
 import { asyncHandler } from "../../middleware/asyncHandler";
-import { UserRole } from "@prisma/client";
 import {
     createUserSchema,
     updateUserSchema,
@@ -27,36 +27,36 @@ const router = Router();
  * Get all users
  * GET /api/users
  */
-router.get("/", requireAuth, allowRole(UserRole.ADMIN), asyncHandler(getUsersController));
+router.get("/", requireAuth, asyncHandler(getUsersController));
 
 /**
  * Get all reservations belonging to a user
  * GET /api/users/:userId/reservations
  */
-router.get("/:userId/reservations", requireAuth, allowRole(UserRole.ADMIN, UserRole.CUSTOMER), asyncHandler(getReservationsByUserIdController));
+router.get("/:userId/reservations", requireAuth, asyncHandler(getReservationsByUserIdController));
 
 /**
  * Get a user by their id
  * GET /api/users/:id
  */
-router.get("/:id", requireAuth, allowRole(UserRole.ADMIN), asyncHandler(getUserByIdController));
+router.get("/:id", requireAuth, asyncHandler(getUserByIdController));
 
 /**
  * Create user
  * POST /api/users
  */
-router.post("/", requireAuth, allowRole(UserRole.ADMIN), validateRequest(createUserSchema), asyncHandler(createUserController));
+router.post("/", requireAuth, validateRequest(createUserSchema), asyncHandler(createUserController));
 
 /**
  * Update user fields by their id
  * PUT /api/users/:id
  */
-router.put("/:id", requireAuth, allowRole(UserRole.ADMIN, UserRole.CUSTOMER), validateRequest(updateUserSchema),asyncHandler(updateUserController));
+router.put("/:id", requireAuth, validateRequest(updateUserSchema),asyncHandler(updateUserController));
 
 /**
  * Delete a user by their id
  * DELETE /api/users/:id
  */
-router.delete("/:id", requireAuth, allowRole(UserRole.ADMIN), asyncHandler(deleteUserController));
+router.delete("/:id", requireAuth, asyncHandler(deleteUserController));
 
 export default router;

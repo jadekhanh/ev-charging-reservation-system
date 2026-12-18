@@ -1,6 +1,9 @@
+import { UserRole } from "@prisma/client";
 import request from "supertest";
 import app from "../src/app";
 import prisma from "../src/config/prisma";
+import { registerUser } from "../src/modules/auth/auth.service";
+import { resetState } from "./support/resetState";
 
 /**
  * Test suite for Authorization API
@@ -8,14 +11,7 @@ import prisma from "../src/config/prisma";
 describe("Auth API", () => {
   // before each test, delete all notifications, payments, sessions, pricing rules, reservations, chargers, stations, and users
   beforeEach(async () => {
-    await prisma.notification.deleteMany();
-    await prisma.payment.deleteMany();
-    await prisma.chargingSession.deleteMany();
-    await prisma.pricingRule.deleteMany();
-    await prisma.reservation.deleteMany();
-    await prisma.charger.deleteMany();
-    await prisma.station.deleteMany();
-    await prisma.user.deleteMany();
+    await resetState({ redis: false });
   });
 
   it("should register a new user", async () => {
@@ -35,6 +31,50 @@ describe("Auth API", () => {
     expect(response.body.data.email).toBe(email);
     // expect response body to not include password hash
     expect(response.body.data.passwordHash).toBeUndefined();
+    // a normal registration is stored as a customer
+    expect(response.body.data.role).toBe(UserRole.CUSTOMER);
+    const stored = await prisma.user.findUniqueOrThrow({ where: { email } });
+    expect(stored.role).toBe(UserRole.CUSTOMER);
+  });
+
+  // logs in as the given user and expects an admin-only route to refuse the token
+  async function expectNoAdminAccess(email: string, password: string) {
+    const login = await request(app).post("/api/auth/login").send({ email, password });
+    expect(login.statusCode).toBe(200);
+    expect(login.body.data.user.role).toBe(UserRole.CUSTOMER);
+
+    const response = await request(app)
+      .get("/api/users")
+      .set("Authorization", `Bearer ${login.body.data.token}`);
+    expect(response.statusCode).toBe(403);
+  }
+
+  it("should ignore an ADMIN role sent to public registration", async () => {
+    const email = `user-${crypto.randomUUID()}@test.com`;
+    const password = "jellycathash6";
+    const response = await request(app)
+      .post("/api/auth/register")
+      .send({ email, password, role: UserRole.ADMIN });
+
+    expect(response.statusCode).toBe(201);
+    expect(response.body.data.role).toBe(UserRole.CUSTOMER);
+    const stored = await prisma.user.findUniqueOrThrow({ where: { email } });
+    expect(stored.role).toBe(UserRole.CUSTOMER);
+    await expectNoAdminAccess(email, password);
+  });
+
+  it("should ignore an unexpected ADMIN field passed directly to the service", async () => {
+    const email = `user-${crypto.randomUUID()}@test.com`;
+    const password = "jellycathash6";
+    // the cast simulates an untyped caller, such as a request body
+    const input = { email, password, role: UserRole.ADMIN } as Parameters<typeof registerUser>[0];
+
+    const user = await registerUser(input);
+
+    expect(user.role).toBe(UserRole.CUSTOMER);
+    const stored = await prisma.user.findUniqueOrThrow({ where: { email } });
+    expect(stored.role).toBe(UserRole.CUSTOMER);
+    await expectNoAdminAccess(email, password);
   });
 
   it("should not register duplicate email", async () => {

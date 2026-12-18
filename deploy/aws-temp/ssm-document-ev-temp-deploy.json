@@ -1,0 +1,67 @@
+{
+  "schemaVersion": "2.2",
+  "description": "ev-temp deployment: verify installed file hashes, then run ev-remote.sh deploy with validated parameters. Runs nothing else.",
+  "parameters": {
+    "apiDigest": {
+      "type": "String",
+      "description": "API image manifest digest",
+      "allowedPattern": "^sha256:[0-9a-f]{64}$"
+    },
+    "migrateDigest": {
+      "type": "String",
+      "description": "Migration image manifest digest",
+      "allowedPattern": "^sha256:[0-9a-f]{64}$"
+    },
+    "instanceId": {
+      "type": "String",
+      "description": "Must equal this host's instance id",
+      "allowedPattern": "^i-[0-9a-f]{17}$"
+    },
+    "forceRecreate": {
+      "type": "String",
+      "description": "Recreate the app container even if the image is unchanged",
+      "allowedValues": [
+        "true",
+        "false"
+      ],
+      "default": "false"
+    },
+    "schemaAck": {
+      "type": "String",
+      "description": "Operator assertion (not proof) that the previous app works on the new schema; required to apply pending migrations",
+      "allowedValues": [
+        "true",
+        "false"
+      ],
+      "default": "false"
+    }
+  },
+  "mainSteps": [
+    {
+      "action": "aws:runShellScript",
+      "name": "verifyAndDeploy",
+      "inputs": {
+        "timeoutSeconds": "1200",
+        "runCommand": [
+          "set -Eeuo pipefail",
+          "umask 077",
+          "cd /opt/ev-temp",
+          "if ! sha256sum -c --strict - >/dev/null 2>&1 <<'EV_EXPECTED_HASHES'",
+          "f43c7d7248e2cf7e92a7a1977ec43b2345409f058f84e77cbee847372214a9e9  /opt/ev-temp/ev-remote.sh",
+          "33478be1e355d171361236fb18ce3d196352d3ebddf2dd0a180ba40448ad69c3  /opt/ev-temp/docker-compose.prod.yml",
+          "54a4edc841404502bab9e43e22ff4928bf1e094022e1dc9c034dec55275925f6  /opt/ev-temp/docker-compose.remote.yml",
+          "5ccf7f14e1784d51d0d33d72b7069753b62a1152846c033c5b402fb8fa91c57d  /opt/ev-temp/Caddyfile.prod",
+          "5ccf7f14e1784d51d0d33d72b7069753b62a1152846c033c5b402fb8fa91c57d  /opt/ev-temp/Caddyfile",
+          "EV_EXPECTED_HASHES",
+          "then echo \"EVDEPLOY|result=refused\"; echo \"EVDEPLOY|reason=host_file_hash_mismatch\"; exit 1",
+          "fi",
+          "for f in \"/opt/ev-temp/ev-remote.sh\" \"/opt/ev-temp/docker-compose.prod.yml\" \"/opt/ev-temp/docker-compose.remote.yml\" \"/opt/ev-temp/Caddyfile.prod\" \"/opt/ev-temp/Caddyfile\" \"/opt/ev-temp\"; do",
+          "  if [ \"$(stat -c %U:%G \"$f\")\" != root:root ] || [ $(( 0$(stat -c %a \"$f\") & 022 )) -ne 0 ]; then echo \"EVDEPLOY|result=refused\"; echo \"EVDEPLOY|reason=host_file_owner_or_mode\"; exit 1",
+          "  fi",
+          "done",
+          "exec /opt/ev-temp/ev-remote.sh deploy '{{ apiDigest }}' '{{ migrateDigest }}' '{{ instanceId }}' '{{ forceRecreate }}' '{{ schemaAck }}'"
+        ]
+      }
+    }
+  ]
+}

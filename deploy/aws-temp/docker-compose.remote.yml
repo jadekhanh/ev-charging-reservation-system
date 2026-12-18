@@ -1,0 +1,58 @@
+# Step 7.H override for the temporary EC2 host. UNTRACKED draft. Used together with the unchanged
+# docker-compose.prod.yml:
+#   docker compose -p ev-temp -f docker-compose.prod.yml -f docker-compose.remote.yml --env-file .env.production ...
+# Never run `config` without -q (it prints resolved secrets).
+#
+# Images are pinned by digest (manifest-list digests resolved 2026-12-17 from the Docker Hub registry API;
+# the instance pulls linux/amd64). APP_IMAGE and MIGRATE_IMAGE (ECR digests) come from the env file.
+# `!reset` needs Compose >= 2.24 (the host has v5.8.1).
+
+services:
+  app:
+    build: !reset null
+    ports: !reset []          # reachable only on the Compose network (Caddy -> app:5000)
+
+  migrate:
+    build: !reset null
+
+  postgres:
+    image: postgres@sha256:a58e0deb74f7f4e9241cabc21dc18b9ba9d1e6d311fe099edbfd52fc8692c811   # postgres:16
+
+  redis:
+    image: redis@sha256:6b645a37f49b0546582468706b32e71a8b7fbb5ba4583d0f9e27a8004716b738      # redis:7
+
+  caddy:
+    image: caddy@sha256:ba5419d52b77fc3e52d78418342ed27f009d9d36dbae790d12a5dfbbde1b4ab7      # caddy:2.11.9
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE]
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 128m
+    ports:
+      - "80:80"
+      - "443:443"            # TCP only: the security group allows no UDP, and HTTP/3 is disabled in the Caddyfile
+    environment:
+      SITE_DOMAIN: ${SITE_DOMAIN:?SITE_DOMAIN is required}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      # TLS_ENV (staging | prod) selects SEPARATE certificate storage, so a staging certificate can never
+      # be found or reused by the production configuration. Production storage is never removed by this
+      # procedure; restarts and recreates keep it.
+      - caddy_data_${TLS_ENV:?TLS_ENV must be staging or prod}:/data
+      - caddy_config_${TLS_ENV}:/config
+    depends_on:
+      app:
+        condition: service_healthy
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  caddy_data_staging:
+  caddy_config_staging:
+  caddy_data_prod:
+  caddy_config_prod:

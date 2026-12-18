@@ -1,0 +1,145 @@
+#!/usr/bin/env bash
+# A tiny stand-in for the docker CLI, driven by files in $FAKE_DIR (a "world"), for infra-free tests
+# of scripts/lib/smoke-guards.sh. Logs every call to $FAKE_DIR/calls. Names listed in $FAKE_DIR/fail
+# make the matching call exit 1: ps inspect network-ls network-inspect volume-ls volume-inspect
+# images save run down rm exec config info stats.
+#
+# containers: id|name|project|service|config_files|working_dir|probe_label|mounts|networks
+#   mounts "volume:NAME;tmpfs:/tmp;bind:/x;" (trailing ;) and networks "a;b;" are ;-separated
+# networks / volumes: name|project|compose-label
+D="${FAKE_DIR:?}"
+echo "$*" >>"$D/calls"
+failing() {
+  case " $(cat "$D/fail" 2>/dev/null) " in
+    *" $1 "*) echo "fake docker: injected failure ($1)" >&2; exit 1 ;;
+  esac
+}
+cmd="${1:-}"; shift || true
+
+match_container() { # line filters...
+  local line="$1" id name project service cfg wd probe mounts nets f n ok=1
+  shift
+  IFS='|' read -r id name project service cfg wd probe mounts nets <<<"$line"
+  for f in "$@"; do
+    case "$f" in
+      label=com.docker.compose.project=*) [ "$project" = "${f#label=com.docker.compose.project=}" ] || ok=0 ;;
+      name=^/*) n="${f#name=^/}"; n="${n%\$}"; [ "$name" = "$n" ] || ok=0 ;;
+      name=*) case "$name" in *"${f#name=}"*) ;; *) ok=0 ;; esac ;;
+      network=*) case ";$nets" in *";${f#network=};"*) ;; *) ok=0 ;; esac ;;
+      volume=*) case ";$mounts" in *";volume:${f#volume=};"*) ;; *) ok=0 ;; esac ;;
+    esac
+  done
+  [ "$ok" = 1 ]
+}
+
+find_container() { # id -> sets the fields
+  local line
+  line="$(grep "^$1|" "$D/containers")" || return 1
+  IFS='|' read -r id name project service cfg wd probe mounts nets <<<"$line"
+}
+
+list_resources() { # file args...
+  local file="$1" filters=() name project label f ok
+  shift
+  while [ $# -gt 0 ]; do case "$1" in --filter) filters+=("$2"); shift 2 ;; *) shift ;; esac; done
+  while IFS='|' read -r name project label; do
+    [ -n "$name" ] || continue
+    ok=1
+    for f in "${filters[@]+"${filters[@]}"}"; do
+      case "$f" in
+        name=*) case "$name" in *"${f#name=}"*) ;; *) ok=0 ;; esac ;;
+        label=com.docker.compose.project=*) [ "$project" = "${f#label=com.docker.compose.project=}" ] || ok=0 ;;
+      esac
+    done
+    [ "$ok" = 1 ] && echo "$name"
+  done <"$file"
+  return 0
+}
+
+case "$cmd" in
+  ps)
+    failing ps
+    filters=()
+    while [ $# -gt 0 ]; do case "$1" in --filter) filters+=("$2"); shift 2 ;; *) shift ;; esac; done
+    while IFS= read -r line; do
+      [ -n "$line" ] || continue
+      if match_container "$line" "${filters[@]+"${filters[@]}"}"; then echo "${line%%|*}"; fi
+    done <"$D/containers"
+    ;;
+  inspect)
+    failing inspect
+    if [ "$1" != "-f" ]; then cat "$D/inspect-$1.json"; exit $?; fi
+    fmt="$2"; ref="$3"
+    find_container "$ref" || { echo "no such container" >&2; exit 1; }
+    case "$fmt" in
+      *'index .Config.Labels "com.docker.compose.project.config_files"'*) echo "$cfg" ;;
+      *'index .Config.Labels "com.docker.compose.project.working_dir"'*) echo "$wd" ;;
+      *'index .Config.Labels "com.docker.compose.project"'*) echo "$project" ;;
+      *'index .Config.Labels "com.docker.compose.service"'*) echo "$service" ;;
+      *'index .Config.Labels "ev-charging-smoke-probe"'*) echo "$probe" ;;
+      *'.Name }}'*) echo "/$name" ;;
+      *'range .Mounts'*)
+        IFS=';' read -ra items <<<"$mounts"
+        for m in "${items[@]+"${items[@]}"}"; do
+          [ -n "$m" ] || continue
+          case "$m" in volume:*) echo "volume|${m#volume:}|/d" ;; *) echo "${m%%:*}||${m#*:}" ;; esac
+        done ;;
+      *'.NetworkSettings.Networks'*)
+        IFS=';' read -ra items <<<"$nets"
+        for n in "${items[@]+"${items[@]}"}"; do [ -n "$n" ] && echo "$n"; done ;;
+      *) echo "fake docker: unsupported format $fmt" >&2; exit 2 ;;
+    esac
+    ;;
+  network|volume)
+    kind="$cmd"; sub="$1"; shift
+    failing "$kind-$sub"
+    file="$D/${kind}s"
+    if [ "$sub" = ls ]; then list_resources "$file" "$@"; exit 0; fi
+    fmt="$2"; ref="$3"
+    line="$(grep "^$ref|" "$file")" || { echo "no such $kind" >&2; exit 1; }
+    IFS='|' read -r name project label <<<"$line"
+    case "$fmt" in
+      *'"com.docker.compose.project"'*) echo "$project" ;;
+      *) echo "$label" ;;
+    esac
+    ;;
+  info) failing info; cat "$D/info" 2>/dev/null ;;
+  stats) failing stats; cat "$D/stats" 2>/dev/null; exit 0 ;;
+  images)
+    failing images
+    tag="${*: -1}"
+    if grep -qx "$tag" "$D/images" 2>/dev/null; then echo "sha256:deadbeef"; fi
+    exit 0
+    ;;
+  save) failing save; cat "$D/archive" ;;
+  run) failing run; cat "$D/fs_out" 2>/dev/null; exit 0 ;;
+  exec) failing exec; cat "$D/tables" ;;
+  rm)
+    failing rm
+    name="${*: -1}"
+    grep -v "^[^|]*|$name|" "$D/containers" >"$D/containers.new"; mv "$D/containers.new" "$D/containers"
+    ;;
+  compose)
+    sub=""
+    for a in "$@"; do case "$a" in ps|config|down) sub="$a"; break ;; esac; done
+    case "$sub" in
+      ps)
+        failing ps
+        svc="${*: -1}"
+        while IFS='|' read -r id name project service rest; do
+          [ "$project" = ev-charging-smoke ] && [ "$service" = "$svc" ] && echo "$id"
+        done <"$D/containers"
+        exit 0 ;;
+      config) failing config; cat "$D/config.json" ;;
+      down)
+        failing down
+        if [ ! -e "$D/down_noop" ]; then
+          for f in containers networks volumes; do
+            grep -v "|ev-charging-smoke|" "$D/$f" >"$D/$f.new"; mv "$D/$f.new" "$D/$f"
+          done
+        fi ;;
+      *) echo "fake docker: unsupported compose call" >&2; exit 2 ;;
+    esac
+    ;;
+  *) echo "fake docker: unsupported command $cmd" >&2; exit 2 ;;
+esac

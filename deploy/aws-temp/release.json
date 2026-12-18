@@ -1,0 +1,8 @@
+{
+  "comment": "The ONE release the deployment workflow may deploy. Changing it is a reviewed commit. The digests are the manifest digests of the images published by the publish-images run recorded below (Task 7.E); the workflow checks the recorded run through the GitHub API and the ECR tags, but ECR tags alone are not proof that CI verified anything.",
+  "commit": "4a44744778bd2992b4e58768cd1f7cc0a4be3ec8",
+  "publish_run_id": "49999565170",
+  "publish_workflow_path": ".github/workflows/publish-images.yml",
+  "api_digest": "sha256:55cd86613b70665721cad8e5f90b9e454a5dfef202633f310c5977f37ebd9662",
+  "migrate_digest": "sha256:d70afb6bb38eb4e0a45b3d39e0276a0c0101571297aa9ac773a97834a6888fab"
+}

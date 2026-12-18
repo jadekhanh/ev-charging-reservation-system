@@ -11,16 +11,22 @@ import {
   deletePricingRuleController,
   estimateSessionCostController,
   getMyPaymentsController,
+  getPaymentEventsController,
   getPaymentByIdController,
   getPaymentsController,
   getPricingRuleByIdController,
   getPricingRulesController,
   refundPaymentController,
+  resolvePaymentController,
+  retryPaymentController,
   updatePricingRuleController,
 } from "./billing.controller";
 import {
   createPricingRuleSchema,
   estimateSessionCostSchema,
+  refundPaymentSchema,
+  resolvePaymentSchema,
+  retryPaymentSchema,
   updatePricingRuleSchema,
 } from "./billing.schema";
 
@@ -134,15 +140,55 @@ router.get(
 );
 
 /**
- * Refund a payment by its id
+ * Request a full refund of a payment by its id
  * POST /api/billing/payments/:id/refund
- * Only accessible to admins
+ * Only accessible to admins; the role is checked again inside the transaction
  */
 router.post(
   "/payments/:id/refund",
   requireAuth,
   allowRole(UserRole.ADMIN),
+  validateRequest(refundPaymentSchema),
   asyncHandler(refundPaymentController),
+);
+
+/**
+ * Retry a definitively declined payment: starts a new generation (new idempotency key)
+ * POST /api/billing/payments/:id/retry
+ * Only accessible to admins; the role is checked again inside the transaction
+ */
+router.post(
+  "/payments/:id/retry",
+  requireAuth,
+  allowRole(UserRole.ADMIN),
+  validateRequest(retryPaymentSchema),
+  asyncHandler(retryPaymentController),
+);
+
+/**
+ * Resolve a payment waiting for review: PAID (verified with the provider), PRICE or WAIVE for
+ * charges; REFUNDED (verified with the provider) for an unknown refund outcome
+ * POST /api/billing/payments/:id/resolve
+ * Only accessible to admins; the role is checked again inside the transaction
+ */
+router.post(
+  "/payments/:id/resolve",
+  requireAuth,
+  allowRole(UserRole.ADMIN),
+  validateRequest(resolvePaymentSchema),
+  asyncHandler(resolvePaymentController),
+);
+
+/**
+ * Audit trail of a payment
+ * GET /api/billing/payments/:id/events
+ * Only accessible to admins
+ */
+router.get(
+  "/payments/:id/events",
+  requireAuth,
+  allowRole(UserRole.ADMIN),
+  asyncHandler(getPaymentEventsController),
 );
 
 export default router;

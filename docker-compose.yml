@@ -1,6 +1,8 @@
 services:
   app:
-    build: .
+    build:
+      context: .
+      target: runtime
     container_name: ev_backend
     restart: always
     ports:
@@ -9,9 +11,10 @@ services:
       - postgres
       - redis
     environment:
+      NODE_ENV: development
       DATABASE_URL: postgresql://postgres:password@postgres:5432/ev_charging_db
       REDIS_URL: redis://redis:6379
-      JWT_SECRET: your_jwt_secret
+      JWT_SECRET: ${JWT_SECRET:?JWT_SECRET is required}
 
   postgres:
     image: postgres:16

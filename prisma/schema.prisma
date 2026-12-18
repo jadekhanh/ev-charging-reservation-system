@@ -50,6 +50,20 @@ enum PaymentStatus {
     PAID
     FAILED
     REFUNDED
+    REQUIRES_REVIEW
+    // a full refund has been requested and is being (or must still be) settled with the provider
+    REFUND_PENDING
+}
+
+// Why a payment has no amount yet
+enum PaymentReviewReason {
+    NO_PRICING_RULE
+    MISSING_ENERGY
+    AMOUNT_OUT_OF_RANGE
+    // a charge whose outcome could not be established; a person must check the provider
+    PROVIDER_OUTCOME_UNKNOWN
+    // a refund whose outcome could not be established; the payment stays charged until a person decides
+    REFUND_OUTCOME_UNKNOWN
 }
 
 enum BillingType {
@@ -190,19 +204,93 @@ model Payment {
     user                  User            @relation(fields: [userId], references: [id])
     reservationId         String
     reservation           Reservation     @relation(fields: [reservationId], references: [id])
-    amountCents           Int
-    currency              String          @default("USD")
+    // null only while status is REQUIRES_REVIEW
+    amountCents           Int?
+    currency              String?         @default("USD")
     status                PaymentStatus   @default(PENDING)
+    // What the amount was priced from. snapshotAt is null on rows written before snapshots.
+    billingType           BillingType?
+    rateCents             Int?
+    pricingRuleId         String?
+    durationMinutes       Int?
+    kwhDelivered          Decimal?        @db.Decimal(10, 3)
+    reviewReason          PaymentReviewReason?
+    snapshotAt            DateTime?
+    // Charge claims (Step 4b). The lease is judged by the database clock only. The CHECK
+    // constraints on these columns exist only in migration SQL.
+    claimToken            String?
+    claimExpiresAt        DateTime?
+    // Part of the idempotency key. A new generation (Step 4c) is a deliberate new charge.
+    chargeGeneration      Int             @default(1)
+    attemptCount          Int             @default(0)
+    // Database time of the first claim of this generation: the replay window starts here.
+    firstAttemptAt        DateTime?
+    // 1 only for obligations created with keyed, claimable charging. Null = never claimable.
+    chargeProtocol        Int?
+    // When recovery may next claim this payment (Step 4c). Null on a fresh obligation: it is
+    // then due shortly after snapshotAt. Judged by the database clock inside the claim.
+    nextAttemptAt         DateTime?
+    // Refunds (Step 4d). Separate from the charge columns above, which stay as the charge's record.
+    // refundGeneration is part of the refund idempotency key; 0 means never requested.
+    refundGeneration      Int             @default(0)
+    refundAttemptCount    Int             @default(0)
+    refundFirstAttemptAt  DateTime?
+    refundClaimToken      String?
+    refundClaimExpiresAt  DateTime?
+    refundNextAttemptAt   DateTime?
+    refundRequestedAt     DateTime?
+    // 1 only for refunds requested under keyed refunding. Null is never recovered automatically.
+    refundProtocol        Int?
+    // why the provider definitively rejected the last refund; not part of paymentSelect
+    refundFailureReason   String?
     stripePaymentIntentId String?         @unique
-    stripeRefundId        String?
+    stripeRefundId        String?         @unique
     paidAt                DateTime?
     refundedAt            DateTime?
     createdAt             DateTime        @default(now())
     updatedAt             DateTime        @updatedAt
 
+    events                PaymentEvent[]
+
     @@index([userId])
     @@index([reservationId])
     @@index([status])
+    @@index([status, nextAttemptAt])
+    @@index([status, refundNextAttemptAt])
+}
+
+// What an administrator or the recovery job did to a payment, written in the same transaction as
+// the change. A trigger rejects UPDATE (migration SQL only); DELETE stays possible, so this is
+// an operational record, not a tamper-proof ledger.
+enum PaymentEventType {
+    RETRY
+    RESOLVE_PAID
+    PRICED
+    WAIVED
+    EXHAUSTED
+    REFUND_REQUESTED
+    REFUND_COMPLETED
+    REFUND_FAILED
+    REFUND_EXHAUSTED
+    REFUND_REVIEW
+    RESOLVE_REFUNDED
+}
+
+model PaymentEvent {
+    id                String           @id @default(uuid())
+    paymentId         String
+    payment           Payment          @relation(fields: [paymentId], references: [id])
+    // null when the recovery job acted; no foreign key, so history outlives the user
+    actorId           String?
+    type              PaymentEventType
+    fromStatus        PaymentStatus
+    toStatus          PaymentStatus
+    generation        Int
+    providerReference String?
+    note              String?
+    createdAt         DateTime         @default(now())
+
+    @@index([paymentId, createdAt])
 }
 
 model Notification {

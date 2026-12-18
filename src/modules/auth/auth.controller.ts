@@ -16,8 +16,6 @@ import { ApiError } from "../../utils/ApiError";
 export async function registerController(req: Request, res: Response) {
     const user = await registerUser(req.body);
 
-    console.log(`User registered successfully: ${user.email}`);
-
     return res.status(201).json({
         success: true,
         data: user,
@@ -31,7 +29,6 @@ export async function registerController(req: Request, res: Response) {
 export async function loginController(req: Request, res: Response) {
     const result = await loginUser(req.body);
 
-    console.log(`User logged in successfully: ${result.user.email}`);
 
     return res.status(200).json({
         success: true,
@@ -58,7 +55,6 @@ export async function getCurrentUserController(req: Request, res: Response) {
         throw new ApiError(404, "User not found");
     }
 
-    console.log("Successfully fetched current user");
 
     return res.status(200).json({
         success: true,

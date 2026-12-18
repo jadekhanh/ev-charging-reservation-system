@@ -1,0 +1,207 @@
+# Native linux/amd64 verification of the container images (Task 07, Step 7.A).
+# Read-only: no secrets, no AWS credentials, no deployment. One attempt per run, no retries.
+#
+# Trigger: workflow_dispatch only. GitHub offers it only for workflow files on the default branch,
+# so this workflow can be dispatched once it is merged. The temporary push trigger was removed after
+# the verification was recorded (run 49954728326 on 3eb7554).
+#
+# Maintenance backlog (non-blocking): GitHub warns that the pinned actions (checkout, setup-node,
+# upload-artifact @v4) run on Node 20, which is deprecated. Upgrading them is deferred.
+name: amd64-verify
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: amd64-verify
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash # bash -e -o pipefail
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Preflight (platform, tools, environment; fails closed)
+        id: preflight
+        run: |
+          fail() { echo "::error::$*"; exit 1; }
+          LOG_DIR="$RUNNER_TEMP/amd64-logs"
+          mkdir -p "$LOG_DIR" || fail "could not create the log directory"
+          echo "LOG_DIR=$LOG_DIR" >>"$GITHUB_ENV"
+
+          [ "$(uname -m)" = "x86_64" ] || fail "not a native amd64 runner"
+          case "$(node -v)" in v24.*) ;; *) fail "Node 24 required, got $(node -v)" ;; esac
+          for t in docker openssl python3 curl git rsync awk tar gzip; do
+            command -v "$t" >/dev/null || fail "missing tool: $t"
+          done
+          docker info >/dev/null 2>&1 || fail "cannot talk to the Docker daemon"
+          docker compose version >/dev/null 2>&1 || fail "docker compose plugin not available"
+          server="$(docker version --format '{{.Server.Version}} {{.Server.Os}}/{{.Server.Arch}}')" || fail "docker version failed"
+          case "$server" in *linux/amd64) ;; *) fail "Docker server is not linux/amd64: $server" ;; esac
+          {
+            echo "arch: $(uname -m)"; echo "node: $(node -v)"; echo "python3: $(python3 --version)"
+            echo "docker server: $server"; docker compose version
+          } >"$LOG_DIR/preflight.log" 2>&1 || fail "could not write the preflight log"
+          cat "$LOG_DIR/preflight.log"
+
+          # the smoke script refuses inherited Compose/credential variables and removes its work dir only under /tmp
+          for v in JWT_SECRET POSTGRES_USER POSTGRES_PASSWORD POSTGRES_DB REDIS_PASSWORD APP_BIND APP_PORT APP_IMAGE MIGRATE_IMAGE ENABLE_SWAGGER CORS_ORIGINS TRUST_PROXY DOCKER_DEFAULT_PLATFORM; do
+            [ -z "$(printenv "$v" || true)" ] || fail "unexpected variable set: $v"
+          done
+          names="$(compgen -e)" || fail "could not list environment variable names"
+          case "$names" in *COMPOSE_*) fail "unexpected COMPOSE_* variable" ;; esac
+          case "${TMPDIR:-/tmp}" in /tmp|/tmp/*) ;; *) fail "unexpected TMPDIR" ;; esac
+
+          ids="$(docker ps -aq --filter name=ev-charging-smoke)" || fail "docker ps failed"
+          [ -z "$ids" ] || fail "pre-existing smoke containers"
+          nets="$(docker network ls -q --filter name=ev-charging-smoke)" || fail "docker network ls failed"
+          [ -z "$nets" ] || fail "pre-existing smoke networks"
+          vols="$(docker volume ls -q --filter name=ev-charging-smoke)" || fail "docker volume ls failed"
+          [ -z "$vols" ] || fail "pre-existing smoke volumes"
+          df -h / ; free -m
+
+      - name: Install locked dependencies
+        run: |
+          npm ci --ignore-scripts
+          npx prisma generate
+          npm rebuild bcrypt
+          node -e 'require("bcrypt").hashSync("x",4); require("@prisma/client"); console.log("bcrypt and Prisma client load on", process.arch)'
+
+      - name: Guard suite (serial)
+        id: guard
+        timeout-minutes: 12
+        run: |
+          start=$(date +%s)
+          set +e
+          npx jest --config jest.guard.config.ts --runInBand --ci 2>&1 | tee "$LOG_DIR/guard.log"
+          st=("${PIPESTATUS[@]}")   # must be the very next command after the pipeline
+          set -e
+          cmd_rc=${st[0]}; tee_rc=${st[1]}
+          echo "guard: command exit=$cmd_rc, tee exit=$tee_rc, seconds=$(( $(date +%s) - start ))" | tee -a "$LOG_DIR/guard.log" || true
+          [ "$cmd_rc" -eq 0 ] || { echo "::error::guard suite failed (exit $cmd_rc)"; exit "$cmd_rc"; }
+          [ "$tee_rc" -eq 0 ] || { echo "::error::could not write the guard log (tee exit $tee_rc)"; exit 1; }
+
+      # The existing smoke workflow, one attempt. A background sampler records container memory; on a
+      # shared CI runner this is an observation, not proof of EC2 capacity.
+      - name: Image smoke test (amd64, single attempt)
+        id: smoke
+        timeout-minutes: 30
+        run: |
+          : >"$LOG_DIR/stats.log"
+          sampler=""
+          stop_sampler() {
+            [ -n "$sampler" ] || return 0
+            pkill -P "$sampler" 2>/dev/null || true
+            kill "$sampler" 2>/dev/null || true
+            wait "$sampler" 2>/dev/null || true
+            sampler=""
+          }
+          trap stop_sampler EXIT
+          ( while true; do docker stats --no-stream --format '{{.Name}} {{.MemUsage}}' >>"$LOG_DIR/stats.log" 2>/dev/null || true; sleep 5; done ) &
+          sampler=$!
+          start=$(date +%s)
+          set +e
+          scripts/smoke-image.sh run 2>&1 | tee "$LOG_DIR/smoke.log"
+          st=("${PIPESTATUS[@]}")   # must be the very next command after the pipeline
+          set -e
+          cmd_rc=${st[0]}; tee_rc=${st[1]}
+          stop_sampler
+          echo "smoke: command exit=$cmd_rc, tee exit=$tee_rc, seconds=$(( $(date +%s) - start ))" | tee -a "$LOG_DIR/smoke.log" || true
+          [ "$cmd_rc" -eq 0 ] || { echo "::error::smoke test failed (exit $cmd_rc)"; exit "$cmd_rc"; }
+          [ "$tee_rc" -eq 0 ] || { echo "::error::could not write the smoke log (tee exit $tee_rc)"; exit 1; }
+
+      - name: Verify cleanup (fails closed)
+        id: cleanup
+        if: always()
+        run: |
+          fail() { echo "::error::$*"; exit 1; }
+          left=""
+          ids="$(docker ps -aq --filter name=ev-charging-smoke)" || fail "docker ps failed; cleanup cannot be verified"
+          nets="$(docker network ls -q --filter name=ev-charging-smoke)" || fail "docker network ls failed; cleanup cannot be verified"
+          vols="$(docker volume ls -q --filter name=ev-charging-smoke)" || fail "docker volume ls failed; cleanup cannot be verified"
+          [ -z "$ids" ] || left="$left containers"
+          [ -z "$nets" ] || left="$left networks"
+          [ -z "$vols" ] || left="$left volumes"
+          [ ! -e "${TMPDIR:-/tmp}/ev-charging-smoke.lock" ] || left="$left lock"
+          [ -z "$left" ] || fail "smoke resources left behind:$left"
+          echo "no smoke containers, networks, volumes or lock left"
+
+      # Diagnostics only. It states the outcome of each verification step and flags missing logs; it
+      # never turns a failed or skipped step into a pass (the final Verdict step decides).
+      - name: Observations (not an EC2 capacity proof)
+        if: always()
+        env:
+          PREFLIGHT: ${{ steps.preflight.outcome }}
+          GUARD: ${{ steps.guard.outcome }}
+          SMOKE: ${{ steps.smoke.outcome }}
+          CLEANUP: ${{ steps.cleanup.outcome }}
+        run: |
+          LOG_DIR="${LOG_DIR:-$RUNNER_TEMP/amd64-logs}"
+          {
+            echo "### amd64 observations"
+            echo "Step outcomes: preflight=$PREFLIGHT guard=$GUARD smoke=$SMOKE cleanup=$CLEANUP"
+            echo "Runner: $(uname -m), $(nproc) vCPU, $(free -m | awk '/Mem:/ {print $2}') MiB RAM. A shared CI runner says nothing about t3.small capacity."
+            for f in preflight guard smoke stats; do
+              [ -s "$LOG_DIR/$f.log" ] || echo "MISSING or empty log: $f.log (diagnostics incomplete; this is not verification)"
+            done
+            echo
+            echo "Images (this run's tags):"
+            if imgs="$(docker images --format '{{.Repository}}:{{.Tag}} {{.Size}}' 2>&1)"; then
+              printf '%s\n' "$imgs" | grep -E '^ev-charging-(api|migrate):smoke-' || echo "none found"
+            else
+              echo "docker images failed: $imgs"
+            fi
+            [ ! -s "$LOG_DIR/smoke.log" ] || grep -E 'runtime image:|migrate image:|ALL CHECKS PASSED|smoke: FAIL' "$LOG_DIR/smoke.log" || true
+            echo
+            echo "Peak container memory seen by 5 s sampling (MiB; sampling can miss spikes):"
+            if [ -s "$LOG_DIR/stats.log" ]; then
+              awk '
+                function mib(v,  n, u) { n = v + 0; u = v; sub(/^[0-9.]+/, "", u)
+                  if (u == "GiB") return n * 1024; if (u == "MiB") return n; if (u == "KiB") return n / 1024; if (u == "B") return n / 1048576; return -1 }
+                { m = mib($2); if (m >= 0 && m > peak[$1]) peak[$1] = m }
+                END { for (c in peak) printf "%s %.0f\n", c, peak[c] }' "$LOG_DIR/stats.log" | sort
+            else
+              echo "no samples recorded"
+            fi
+          } >"$RUNNER_TEMP/observations.md" 2>&1 || echo "observations could not be fully collected"
+          cat "$RUNNER_TEMP/observations.md" || true
+          cat "$RUNNER_TEMP/observations.md" >>"$GITHUB_STEP_SUMMARY" || true
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: amd64-verify-logs
+          path: ${{ runner.temp }}/amd64-logs
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: Verdict
+        if: always()
+        env:
+          PREFLIGHT: ${{ steps.preflight.outcome }}
+          GUARD: ${{ steps.guard.outcome }}
+          SMOKE: ${{ steps.smoke.outcome }}
+          CLEANUP: ${{ steps.cleanup.outcome }}
+        run: |
+          echo "preflight=$PREFLIGHT guard=$GUARD smoke=$SMOKE cleanup=$CLEANUP"
+          if [ "$PREFLIGHT" = success ] && [ "$GUARD" = success ] && [ "$SMOKE" = success ] && [ "$CLEANUP" = success ]; then
+            echo "amd64 VERIFIED on this runner: guard suite, image smoke test and cleanup all passed"
+          else
+            echo "::error::amd64 verification NOT established (a step failed, was skipped or was cancelled)"
+            exit 1
+          fi

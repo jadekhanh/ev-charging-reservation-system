@@ -3,12 +3,10 @@
  */
 import { Request, Response } from "express";
 
-export function notFoundHandler(req: Request, res: Response) {
-    // request reache here because no route matched
+export function notFoundHandler(_req: Request, res: Response) {
+    // request reached here because no route matched; the path and query are never echoed
     return res.status(404).json({
         success: false,
-        // method: GET, POST, PUT, DELETE
-        // originalUrl = API route
-        message: `Route not found: ${req.method} ${req.originalUrl}`,
+        message: "Route not found",
     });
 }

@@ -1,0 +1,31 @@
+# secrets: never enter the build context
+**/.env
+**/.env.*
+
+# host-built or platform-specific artifacts
+**/node_modules
+dist
+
+# credentials and keys, wherever they are
+.npmrc
+**/*.pem
+**/*.key
+
+# version control and OS/editor metadata
+.git
+**/.DS_Store
+.claude
+
+# not needed to build or run the production image
+tests
+jest.config.ts
+coverage
+*.md
+jest.guard.config.ts
+
+# never ship the dev seed (it wipes every table), compose files or the test-stack script
+prisma/seed.ts
+docker-compose*.yml
+scripts/test-infra.sh
+scripts/smoke-image.sh
+scripts/lib

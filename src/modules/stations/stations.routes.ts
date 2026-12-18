@@ -42,7 +42,8 @@ router.get("/:stationId/chargers", requireAuth, allowRole(UserRole.ADMIN, UserRo
  * Get all reservations belonging to a station
  * GET /api/stations/:stationId/reservations
  */
-router.get("/:stationId/reservations", requireAuth, allowRole(UserRole.ADMIN), asyncHandler(getReservationsByStationIdController));
+// authorized in the reservations service
+router.get("/:stationId/reservations", requireAuth, asyncHandler(getReservationsByStationIdController));
 
 /**
  * Get a station by its id

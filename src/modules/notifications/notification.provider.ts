@@ -1,3 +1,5 @@
+import { logger } from "../../utils/logger";
+
 /**
  * Input data for sending an email notification
  */
@@ -32,18 +34,9 @@ class MockNotificationProvider implements NotificationProvider {
   async sendEmail(
     input: SendEmailNotificationInput,
   ): Promise<SendEmailNotificationResult> {
-    /**
-     * Console log email details (notification id, to, subject, body) to the server console to mock the email being sent
-     * Example:
-     *
-     * [notification:abc-123-def]
-     * email to plushies@test.com
-     * subject: Reservation confirmed
-     * body: Your charging reservation has been confirmed.
-     */
-    console.log(
-      `[notification:${input.notificationId}]\nemail to ${input.to}\nsubject: ${input.subject}\nbody: ${input.body}`,
-    );
+    // Mock provider: nothing is sent. The recipient, subject and body are never logged, in any
+    // environment; only the fact that a mock email was handled.
+    logger.info("notification_mock_sent");
 
     // always return success
     return {

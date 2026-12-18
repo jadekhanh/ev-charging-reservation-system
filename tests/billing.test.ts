@@ -12,7 +12,7 @@ import request from "supertest";
 import app from "../src/app";
 import { env } from "../src/config/env";
 import prisma from "../src/config/prisma";
-import redis from "../src/config/redis";
+import { resetState } from "./support/resetState";
 
 /**
  * Creates fake JWT token for testing protected routes
@@ -27,15 +27,7 @@ function createTestToken(userId: string, role: UserRole) {
 describe("Billing API", () => {
   // before each test, delete all notifications, payments, sessions, pricing rules, reservations, chargers, stations, and users
   beforeEach(async () => {
-    await redis.flushDb();
-    await prisma.notification.deleteMany();
-    await prisma.payment.deleteMany();
-    await prisma.chargingSession.deleteMany();
-    await prisma.pricingRule.deleteMany();
-    await prisma.reservation.deleteMany();
-    await prisma.charger.deleteMany();
-    await prisma.station.deleteMany();
-    await prisma.user.deleteMany();
+    await resetState();
   });
 
   it("should allow admin to create a pricing rule", async () => {
@@ -306,5 +298,85 @@ describe("Billing API", () => {
     expect(response.statusCode).toBe(403);
     // expect response success to be false
     expect(response.body.success).toBe(false);
+  });
+
+  async function createAdminAuth() {
+    const admin = await prisma.user.create({
+      data: {
+        email: `admin-${crypto.randomUUID()}@test.com`,
+        passwordHash: "adminhash1",
+        role: UserRole.ADMIN,
+      },
+    });
+    return `Bearer ${createTestToken(admin.id, UserRole.ADMIN)}`;
+  }
+
+  // a non-default currency and a disabled rule, so an applied default would be visible
+  const createRule = (isActive = false) =>
+    prisma.pricingRule.create({
+      data: {
+        billingType: BillingType.PER_KWH,
+        powerLevel: PowerLevel.DC_FAST,
+        rateCents: 40,
+        currency: "EUR",
+        isActive,
+      },
+    });
+
+  async function updateRule(id: string, payload: object) {
+    return request(app)
+      .put(`/api/billing/pricing/${id}`)
+      .set("Authorization", await createAdminAuth())
+      .send(payload);
+  }
+
+  const storedRule = (id: string) => prisma.pricingRule.findUniqueOrThrow({ where: { id } });
+
+  it.each([
+    ["nothing", {}],
+    ["rateCents only", { rateCents: 55 }],
+    ["currency only", { currency: "GBP" }],
+    ["isActive only", { isActive: true }],
+    ["currency and isActive", { currency: "GBP", isActive: true }],
+    ["a null power level", { powerLevel: null }],
+  ])("should change only what a partial update sends: %s", async (_name, payload) => {
+    const rule = await createRule();
+
+    const response = await updateRule(rule.id, payload);
+
+    expect(response.statusCode).toBe(200);
+    const { updatedAt, ...unchanged } = rule;
+    expect(await storedRule(rule.id)).toMatchObject({ ...unchanged, ...payload });
+  });
+
+  it("should disable an active rule when isActive false is sent", async () => {
+    const rule = await createRule(true);
+
+    const response = await updateRule(rule.id, { isActive: false });
+
+    expect(response.statusCode).toBe(200);
+    expect(await storedRule(rule.id)).toMatchObject({ isActive: false, currency: "EUR" });
+  });
+
+  it("should leave a rule unchanged when an update is invalid", async () => {
+    const rule = await createRule();
+
+    const response = await updateRule(rule.id, { currency: "EURO", rateCents: 55 });
+
+    expect(response.statusCode).toBe(400);
+    expect(await storedRule(rule.id)).toEqual(rule);
+  });
+
+  it("should apply creation defaults when currency and isActive are omitted", async () => {
+    const response = await request(app)
+      .post("/api/billing/pricing")
+      .set("Authorization", await createAdminAuth())
+      .send({ billingType: BillingType.FLAT, rateCents: 100 });
+
+    expect(response.statusCode).toBe(201);
+    expect(await storedRule(response.body.data.id)).toMatchObject({
+      currency: "USD",
+      isActive: true,
+    });
   });
 });

@@ -3,13 +3,38 @@ import {
   ChargerStatus,
   ConnectorType,
   PowerLevel,
+  PrismaClient,
   ReservationStatus,
 } from "@prisma/client";
-import prisma from "../src/config/prisma";
+import { loadDevEnv } from "../src/config/loadDevEnv";
+import { assertSafeSeedTarget } from "../src/config/testTargets";
 
+/**
+ * Seeds the local DEV database only. Wipes all tables first.
+ * Requires: NODE_ENV=development, ALLOW_DEV_SEED=1 (set in the shell, never in a file), and the exact
+ * local dev target (postgres@localhost|127.0.0.1:5432/ev_charging_db). Test targets are rejected.
+ */
 async function main() {
+  // Explicit shell opt-in is checked BEFORE .env.local is loaded, so the file can never grant it.
+  if (process.env.ALLOW_DEV_SEED !== "1") {
+    throw new Error("Unsafe seed target: set ALLOW_DEV_SEED=1 in the shell to opt in");
+  }
+  // .env.local, only if NODE_ENV is development or unset; shell values win.
+  loadDevEnv(process.env, { allowUnsetNodeEnv: true });
+  assertSafeSeedTarget(process.env); // validate BEFORE any Prisma client exists
+  // Dedicated client with the validated URL; not the shared cached application client.
+  const prisma = new PrismaClient({ datasourceUrl: process.env.DATABASE_URL });
+  try {
+    await seed(prisma);
+  } finally {
+    await prisma.$disconnect(); // always completes before the process can exit
+  }
+}
+
+async function seed(prisma: PrismaClient) {
   // clearing database before starting seeding
   await prisma.notification.deleteMany();
+  await prisma.paymentEvent.deleteMany();
   await prisma.payment.deleteMany();
   await prisma.chargingSession.deleteMany();
   await prisma.pricingRule.deleteMany();
@@ -331,11 +356,12 @@ async function main() {
   });
 }
 
-main()
-  .catch((error) => {
-    console.error(error);
-    process.exit(1);
-  })
-  .finally(async () => {
-    await prisma.$disconnect();
-  });
+main().catch((error: unknown) => {
+  // Only our own guard messages are printed; raw driver errors can contain connection details.
+  const message =
+    error instanceof Error && error.message.startsWith("Unsafe seed target")
+      ? error.message
+      : `Seed failed (${error instanceof Error ? error.name : "unknown error"})`;
+  console.error(message);
+  process.exitCode = 1;
+});

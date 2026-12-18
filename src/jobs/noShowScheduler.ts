@@ -1,30 +1,28 @@
 import { env } from "../config/env";
 import { processNoShowReservations } from "../modules/sessions/sessions.service";
+import { createRecoveryJob, JobHandle, NOOP_JOB } from "./repeatingJob";
+import { logger } from "../utils/logger";
 
 /**
- * Start a background job that cancels no-show reservations on an interval
+ * Start a background job that cancels no-show reservations on an interval. Runs never overlap in
+ * this process; other instances are safe on their own (one locked transaction per reservation).
+ * The returned handle stops new ticks and waits for a run in progress.
  */
-export function startNoShowScheduler() {
+export function startNoShowScheduler(): JobHandle {
   if (env.NODE_ENV === "test") {
-    return;
+    return NOOP_JOB;
   }
 
-  // calculate the interval in milliseconds
-  const intervalMs = env.NO_SHOW_PROCESS_INTERVAL_MINUTES * 60 * 1000;
-
-  setInterval(async () => {
-    try {
-      // process no-show reservations
+  const job = createRecoveryJob({
+    intervalMs: env.NO_SHOW_PROCESS_INTERVAL_MINUTES * 60 * 1000,
+    label: "No-show scheduler",
+    run: async () => {
       const cancelledReservations = await processNoShowReservations();
-
-      // if there are any cancelled reservations, log the number of cancelled reservations
       if (cancelledReservations.length > 0) {
-        console.log(
-          `Processed ${cancelledReservations.length} no-show reservation(s)`,
-        );
+        logger.info("no_show_processed", { count: cancelledReservations.length });
       }
-    } catch (error) {
-      console.error("No-show scheduler failed:", error);
-    }
-  }, intervalMs);
+    },
+  });
+  job.start();
+  return job;
 }
