@@ -3,6 +3,10 @@
 Scope: redeploy an already published, already verified release to the one temporary instance, from a manually started,
 approval-gated GitHub Actions run. Not a general deployment platform. Nothing here extends the instance expiry.
 
+**Historical document:** the temporary instance and every AWS and GitHub object this runbook refers to were decommissioned on 2026-12-18. The
+instructions below describe what was built and how it was operated; they cannot be followed against the current account without recreating that
+infrastructure.
+
 ## What runs where
 | Piece | File | Notes |
 |---|---|---|

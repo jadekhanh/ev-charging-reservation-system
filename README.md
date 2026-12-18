@@ -477,6 +477,16 @@ To stop backend:
 Ctrl + C
 ```
 
+## Cloud deployment (temporary demonstration)
+
+This API was deployed once to AWS as a **temporary, cost-limited demonstration** (mock payments, synthetic data); it is **not a permanently hosted service**: the infrastructure was decommissioned on 2026-12-18 and no endpoint is live. The "Security status: do not deploy" gaps above still apply. Setup: images built and smoke-tested on amd64 in GitHub Actions and published by digest to a private ECR repository; one EC2 instance running Docker Compose (API, PostgreSQL, Redis, Caddy with a Let's Encrypt certificate); an approval-gated deployment workflow using GitHub OIDC and a single pinned SSM document; CloudWatch basic metrics plus read-only host checks.
+
+- **Live-verified:** image publish and pull by digest, HTTPS with a verified certificate, `/healthz` and `/readyz`, a 39-check production smoke test (39 passed), a graceful restart, one approval-gated same-release redeployment, and resource snapshots (light load only).
+- **Mocked only:** the host deployment state machine, blocking states, rollback eligibility and migration safeguards (offline tests).
+- **Not tested:** deploying a different release, live rollback, migration-bearing deployments, zero-downtime deploys, load or capacity, real payments.
+
+Details, architecture diagram, screenshots and limitations: [docs/cloud-deployment.md](docs/cloud-deployment.md). Sanitized timeline and measurements: [docs/deployment/EVIDENCE.md](docs/deployment/EVIDENCE.md). Operations: [deploy/aws-temp/RUNBOOK_DEPLOY.md](deploy/aws-temp/RUNBOOK_DEPLOY.md).
+
 ## Production configuration and process lifecycle
 
 **Startup validation.** With `NODE_ENV=production` the process refuses to start (listing variable names and rules, never values) unless: `JWT_SECRET` is at least 32 characters with 12 distinct characters, is not a placeholder and does not match the fingerprint list of known-leaked secrets (`src/config/compromisedSecrets.ts`, SHA-256 digests only); `DATABASE_URL`/`REDIS_URL` are well-formed, include the required parts and are not the isolated test targets; `PAYMENT_PROVIDER=mock` is set explicitly and `STRIPE_SECRET_KEY` is unset (real Stripe is not production-ready); scheduler and shutdown settings are within bounds. These checks reject weak and known values only. They cannot prove a secret is strong: generate it randomly (`openssl rand -base64 48`) and keep it in the platform's secret store. `NODE_ENV` must be set for `npm start`.
