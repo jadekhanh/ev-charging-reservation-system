@@ -47,8 +47,8 @@ flowchart LR
 
 ## 2. CI/CD
 
-Three workflows ([`.github/workflows/`](../.github/workflows)). Each has two jobs on purpose: the job that runs repository code has no AWS
-access, and the job that touches AWS runs behind a protected environment.
+Three workflows ([`.github/workflows/`](../.github/workflows)). `publish-images` and `deploy-ec2` each have two jobs on purpose: the job that runs repository code has no AWS
+access, and the job that touches AWS runs behind a protected environment. `amd64-verify` has a single job and uses no AWS access.
 
 1. **`amd64-verify`**: native linux/amd64 verification of the images (guard suite plus the disposable-infrastructure image smoke test).
 2. **`publish-images`**: `verify` (no AWS, no `id-token`) builds and smoke-tests, then `publish` (environment with a required
@@ -65,7 +65,8 @@ Design choices:
   host script, both Compose files and the Caddyfile. Its parameters are pattern-validated.
 - **Concurrency.** A workflow concurrency group plus a host-side lock.
 - **Triggers.** Both publish and deploy ran through a temporary `push` trigger that was removed afterwards; the committed workflows are
-  `workflow_dispatch` only, which GitHub can start only for files on the default branch, so they cannot be run again from this branch.
+  `workflow_dispatch` only. GitHub starts such workflows only from the default branch; they reached `main` with PR #1, so they can now be dispatched by hand, but see the next point.
+- **Workflows today.** `publish-images` and `deploy-ec2` can no longer succeed: the protected environments and their variables, the OIDC roles and provider, the SSM document, the permissions boundary, the registry and the instance were deleted on 2026-12-18. Recreating the infrastructure would require restoring the approval gate (required reviewer, no admin bypass, branch rule), the scoped OIDC roles with their boundary and the pinned SSM document first; none of that exists now. `amd64-verify` needs no AWS.
 - Action versions are pinned by commit SHA. They run on the deprecated Node 20 runtime (warnings visible in the screenshots); this is a known, non-blocking backlog item.
 
 ## 3. Security controls
@@ -73,11 +74,11 @@ Design choices:
 Implemented (configuration read from the repository; runtime effect LIVE where stated in section 6):
 - GitHub OIDC with exact `aud` and environment `sub` conditions; every project IAM role has a permissions boundary; the deploy role cannot run `AWS-RunShellScript`, edit documents, read parameters or use IAM/KMS (checked by **policy simulation, 33 cases**, which is not a runtime test).
 - Secrets only in Parameter Store and the host's mode-600 environment file; never in git, workflow variables, command text or logs. After an image pull the registry credential is removed from the host.
-- Production configuration validation (the process refuses weak or placeholder secrets, requires `PAYMENT_PROVIDER=mock`), Swagger off, fixed 404/413/400 messages, sanitized structured logs, rate limits keyed correctly behind one trusted proxy hop (see the README sections on production configuration and observability).
+- Production configuration validation (the process refuses weak or placeholder secrets, requires `PAYMENT_PROVIDER=mock`), Swagger off, fixed 404/413/400 messages, sanitized structured logs, rate limits keyed correctly behind one trusted proxy hop (see [operations.md](operations.md#production-configuration-and-process-lifecycle)).
 - Encrypted root volume (AWS-managed key), IMDSv2 required with hop limit 1.
 
 Honest limits:
-- The README's **"Security status: do not deploy"** gaps still apply (for example no token revocation, ad hoc ownership checks, no real payment method). That is why only mock payments and synthetic data were used.
+- The current limitations listed in the [README](../README.md#production-readiness--known-limitations) and [engineering-design.md](engineering-design.md#current-material-limitations) still apply (for example no token revocation, ad hoc ownership checks, no real payment method). That is why only mock payments and synthetic data were used.
 - The host's SSH daemon listened on port 22; only the security group (80/443) kept it unreachable, and the instance had no key pair. Access was through SSM.
 - Anyone able to send an SSM command as root on the host can read what the host holds; the secrets were disposable.
 - The container metadata-endpoint block is a hop-limit mitigation, not an isolation guarantee.
@@ -115,6 +116,9 @@ Honest limits:
 Published release: source commit `4a44744778bd2992b4e58768cd1f7cc0a4be3ec8`; API image `sha256:55cd86613b70665721cad8e5f90b9e454a5dfef202633f310c5977f37ebd9662`; migration image `sha256:d70afb6bb38eb4e0a45b3d39e0276a0c0101571297aa9ac773a97834a6888fab`.
 Runs: [publish](https://github.com/jadekhanh/ev-charging-reservation-system/actions/runs/49999565170), [amd64 verification](https://github.com/jadekhanh/ev-charging-reservation-system/actions/runs/49954728326), [deploy](https://github.com/jadekhanh/ev-charging-reservation-system/actions/runs/50225880045).
 
+### Test evidence
+Guard (unit) tests: 28 suites, 521 passed, read from the CI logs of runs 49954728326 and 49999565170. Integration tests: 23 suites, 385 passed per the developer's local runs; no log was retained, so this is not independently verified. Both are explained in [operations.md](operations.md#running-the-tests).
+
 ### Mocked only (offline tests, no AWS)
 101 + 114 + 42 offline checks cover the host state machine, blocking states, rollback eligibility, backup-before-migration, config restoration, lock handling, the SSM document generator and static workflow properties.
 
@@ -148,7 +152,7 @@ Captured during the demonstration (account and instance identifiers and addresse
 
 ## 8. Temporary lifecycle and cost
 
-- **Lifecycle.** The instance was launched with an expiry timer set to 72 hours and instance-initiated shutdown set to terminate. Teardown was planned by exact resource identifiers recorded in a private ledger (instance and volume, security group, parameters, ECR images and repository, IAM roles, instance profile, OIDC provider, SSM document, permissions boundary, GitHub environments, DNS name), followed by a read-back comparison against a pre-deployment inventory. Account-level cost budgets and AWS-managed keys were intentionally kept.
+- **Lifecycle.** The instance was launched with a 4-hour self-termination expiry timer and instance-initiated shutdown set to terminate. After the timer logic and a reboot were verified, and with explicit approval, the expiry was extended once to 72 hours after launch (2026-12-20 08:47 UTC); it was never extended again. Teardown was planned by exact resource identifiers recorded in a private ledger (instance and volume, security group, parameters, ECR images and repository, IAM roles, instance profile, OIDC provider, SSM document, permissions boundary, GitHub environments, DNS name), followed by a read-back comparison against a pre-deployment inventory. Account-level cost budgets and AWS-managed keys were intentionally kept.
 - **Decommission status (2026-12-18):** the instance was terminated explicitly (before its 72-hour deadline), and its volume, network interface and public address were confirmed gone. The security group, parameters, registry images and repository, IAM roles, instance profile, GitHub OIDC provider, deployment document, permissions boundary, SSO permission set and GitHub environments were then deleted, and the DNS name was removed. A read-only sweep of all 17 enabled regions plus account-level IAM, Identity Center and networking showed only the pre-existing resources, the two cost budgets and two free AWS-managed keys. **Not confirmed:** final billed amounts (billing data lags; to be checked in the billing console) and rotation of the DNS provider token (no rotation control was visible; the account has no domains left).
 - **Cost.** About $0.028 per hour while running (compute, public IPv4, storage), roughly $2 for 72 hours, at list prices; an estimate, not billed data. Registry storage was a few cents per month.
 - **Capacity.** The numbers above are idle or light-load observations on a 2 GiB instance, not capacity planning.

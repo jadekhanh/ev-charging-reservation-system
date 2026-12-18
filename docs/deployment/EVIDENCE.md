@@ -1,7 +1,7 @@
 # Cloud deployment evidence (temporary AWS demonstration)
 
-Sanitized record of a temporary, cost-limited deployment of this API on AWS. It was written on 2026-12-18 from the project's
-resource ledger, the deployment runbook and GitHub Actions history. Account IDs, IP addresses, hostnames, resource IDs, role
+Sanitized record of a temporary, cost-limited deployment of this API on AWS. It was written on 2026-12-18 from a private,
+untracked resource ledger (not in the repository), the deployment runbook and GitHub Actions history. Account IDs, IP addresses, hostnames, resource IDs, role
 ARNs, secrets and personal data are deliberately left out.
 
 **Status:** the evidence below was collected while the infrastructure was running. The temporary infrastructure was decommissioned on
@@ -37,7 +37,7 @@ Design points (LIVE unless stated):
 - Only Caddy publishes ports (80 and 443). The app, PostgreSQL and Redis publish nothing. The security group allowed only 80 and 443.
 - Images pulled by immutable digest from a private ECR repository with immutable tags and scan on push; no registry credential left on the host after a pull.
 - No long-lived AWS keys in GitHub: workflows assume IAM roles through OIDC, behind a protected GitHub environment with a required reviewer.
-- IMDSv2 required, encrypted root volume, instance-initiated shutdown set to terminate, and a systemd expiry timer that powers the instance off at a fixed deadline. The poweroff-to-terminate chain itself was never exercised before decommissioning (UNVERIFIED).
+- IMDSv2 required, encrypted root volume, instance-initiated shutdown set to terminate, and a systemd expiry timer that powers the instance off at a fixed deadline (initially 4 hours after launch; extended once to 72 hours with explicit approval after the timer logic and a reboot were verified). The poweroff-to-terminate chain itself was never exercised before decommissioning (UNVERIFIED).
 - Secrets lived in SSM Parameter Store as SecureStrings and were read by the instance role; they were never committed or placed in command text.
 - All IAM roles carried a permissions boundary. The deploy role could start only one pinned custom SSM document (version and content hash pinned in the workflow), not arbitrary shell commands (checked by IAM policy simulation, 33 cases, 0 mismatches; a simulation, not runtime proof).
 
@@ -45,7 +45,7 @@ Design points (LIVE unless stated):
 | When | Event | Label |
 |---|---|---|
 | 2026-12-17 | Images built, smoke-tested on native linux/amd64 in CI, published to ECR by digest ([amd64 verification run](https://github.com/jadekhanh/ev-charging-reservation-system/actions/runs/49954728326), [publish run](https://github.com/jadekhanh/ev-charging-reservation-system/actions/runs/49999565170)). An earlier amd64 verification run failed and was fixed in commit `3eb7554` | LIVE |
-| 2026-12-17 08:47 | Single EC2 instance launched (t3.small, 20 GB encrypted gp3), instance identity and expiry timer verified | LIVE |
+| 2026-12-17 08:47 | Single EC2 instance launched (t3.small, 20 GB encrypted gp3), instance identity and a 4-hour expiry timer verified; after a reboot test the expiry was extended once to 72 hours after launch | LIVE |
 | 2026-12-17 ~18:30 to 19:30 | Application deployed by digest, production TLS issued, admin bootstrap, end-to-end smoke test, restart test, resource sampling | LIVE |
 | 2026-12-18 ~04:20 to 04:40 | Approval-gated GitHub Actions redeploy of the same release over SSM ([deploy run](https://github.com/jadekhanh/ev-charging-reservation-system/actions/runs/50225880045)) | LIVE |
 | 2026-12-18 | Read-only monitoring review and teardown planning | LIVE (read-only) |
@@ -103,6 +103,11 @@ Host read-back afterwards: deployment state `verified`; only the API container r
 - Logs reviewed with identifiers masked: no unexpected application errors; one proxy 502 during the first app start, none afterwards.
 - These are idle or light-load numbers. **UNVERIFIED:** behavior under real traffic (no load test was run).
 
+## 7b. Test evidence
+- Guard (unit) tests: 28 suites, **521 passed**, read directly from the CI logs of runs [49954728326](https://github.com/jadekhanh/ev-charging-reservation-system/actions/runs/49954728326) and [49999565170](https://github.com/jadekhanh/ev-charging-reservation-system/actions/runs/49999565170).
+- Integration tests: 23 suites, 385 passed according to the developer's earlier local runs. **Historical report only**: no log was retained, so it is not independently verified. A static count finds 306 `it`/`test` declarations in those files (parameterized tables expand at runtime).
+- Offline deployment checks (mocked): 101 + 114 + 42 = 257. Live production smoke test: 39 of 39.
+
 ## 8. Live-tested, mocked and unverified
 | Behavior | Status |
 |---|---|
@@ -115,14 +120,14 @@ Host read-back afterwards: deployment state `verified`; only the API container r
 | Expiry timer powering the instance off and EC2 terminating it | UNVERIFIED (logic dry-run and reboot persistence tested; the real poweroff was not) |
 | Real payment provider | Not supported in this release; mock only |
 | Application behavior under load, security hardening beyond the documented controls, image vulnerabilities beyond the basic scan | UNVERIFIED |
-Other known limits: the deploy workflow is `workflow_dispatch` only and GitHub starts such workflows only from the default branch, so after its temporary push trigger was removed it could not be started again without merging; a hung operating system would not trigger the expiry timer; notifications lost after commit are never resent; review payments need an administrator.
+Other known limits: the deploy workflow is `workflow_dispatch` only; it reached `main` with PR #1 and can be dispatched by hand, but the environments, IAM roles, SSM document and registry it needs were deleted, so it cannot succeed; a hung operating system would not trigger the expiry timer; notifications lost after commit are never resent; review payments need an administrator.
 
 ## 9. Cost
 Estimated about $0.028 per hour for the instance (compute, public IPv4 and storage); a 72-hour run was budgeted at about $2. This is an estimate from list prices, not billed data. Two monthly budgets with alerts ($5 and $10) were in place; they are alerts, not spending caps. Billing data lags by hours to a day.
 
 ## 10. Decommission status
 Decommissioned on 2026-12-18 (UTC), in dependency order, with a read-only check after each step:
-1. DNS name deleted, then the instance terminated explicitly (before the 72-hour expiry). Root volume, network interface and public address confirmed gone; the volume was confirmed absent, not merely deleting.
+1. DNS name deleted, then the instance terminated explicitly (about 24 hours after launch, before the 72-hour expiry). Root volume, network interface and public address confirmed gone; the volume was confirmed absent, not merely deleting.
 2. Security group, five Parameter Store secrets, the two registry images by exact digest, the (empty) registry repository, instance profile, three IAM roles and the GitHub OIDC provider deleted.
 3. Deployment document, permissions boundary, SSO permission set and assignment, and both GitHub environments deleted manually through the consoles. GitHub Actions history, branches and commits were kept.
 4. Final sweep of all 17 enabled regions plus account-level IAM, Organizations, Identity Center, S3 bucket listing and default networking, compared with the pre-deployment inventory: nothing from this project remained.
