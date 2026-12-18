@@ -1,0 +1,16 @@
+{
+	# no ACME account email on purpose (nothing personal is shared with the CA)
+	admin off
+	servers {
+		protocols h1 h2
+	}
+	# STAGING CA: certificates are deliberately untrusted. Used only with TLS_ENV=staging.
+	acme_ca https://acme-staging-v02.api.letsencrypt.org/directory
+}
+
+{$SITE_DOMAIN} {
+	encode zstd gzip
+	# Caddy does not trust client-supplied X-Forwarded-* (no trusted_proxies) and sets them itself:
+	# exactly one proxy hop, matching TRUST_PROXY=1 in the app.
+	reverse_proxy app:5000
+}

@@ -1,0 +1,15 @@
+{
+	# no ACME account email on purpose (nothing personal is shared with the CA)
+	admin off
+	servers {
+		protocols h1 h2
+	}
+	# default CA: Let's Encrypt production (no acme_ca line). Used only with TLS_ENV=prod.
+}
+
+{$SITE_DOMAIN} {
+	encode zstd gzip
+	# Caddy does not trust client-supplied X-Forwarded-* (no trusted_proxies) and sets them itself:
+	# exactly one proxy hop, matching TRUST_PROXY=1 in the app.
+	reverse_proxy app:5000
+}

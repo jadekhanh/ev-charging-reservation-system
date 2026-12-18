@@ -1,0 +1,263 @@
+# Deploy the pinned, already-published release to the temporary EC2 host (Task 8.A).
+#
+# Manual only. Two jobs, deliberately separate (same pattern as publish-images.yml):
+#   validate  no environment, no id-token, no AWS access. Checks the pinned release manifest, the recorded publish run
+#             (GitHub API), the generated SSM document against the tracked files and runs the offline test suites.
+#   deploy    protected environment ev-temp-deploy-aws (required reviewer, branch rule). Assumes ev-temp-gha-deploy
+#             through OIDC (no stored keys). That role can only start the pinned custom SSM document; it cannot run
+#             arbitrary shell, change the document, read parameters or pull/push images.
+#
+# What is deployed is fixed by deploy/aws-temp/release.json (exact API and migration digests from the publish run
+# recorded there). There are no digest inputs. The host verifies the sha256 of its installed script and configuration
+# BEFORE running them and holds a lock; this workflow's concurrency group is only the first line of defence.
+#
+# TRIGGER: workflow_dispatch. GitHub offers it only for workflow files on the default branch (main has none), so the
+# TEMPORARY push trigger below lets the reviewer-gated demonstration run from feature/cloud-deployment. REMOVE the
+# push trigger after the demonstration (as was done for publish-images.yml).
+#
+# Environment ev-temp-deploy-aws must define the variables (not secrets): AWS_DEPLOY_ROLE_ARN, EC2_INSTANCE_ID,
+# SSM_DOCUMENT_VERSION, SSM_DOCUMENT_HASH, SITE_HOST. This is a PUBLIC repository: logs are public, so the account
+# ID and instance ID are masked and only whitelisted lines of the host output are ever printed.
+name: deploy-ec2
+
+on:
+  workflow_dispatch:
+    inputs:
+      force_recreate:
+        description: "Recreate the app container even if the image is unchanged (the demonstration uses this)"
+        type: boolean
+        default: false
+      schema_ack:
+        description: "Operator ASSERTION (not proof) that the previous app works on a new schema; needed only to apply pending migrations"
+        type: boolean
+        default: false
+  # TEMPORARY (demonstration only, remove afterwards):
+  push:
+    branches: [feature/cloud-deployment]
+    paths: [".github/workflows/deploy-ec2.yml"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-ev-temp
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: us-east-1
+  ECR_REPOSITORY: ev-temp-evcharging
+  EXPECTED_ROLE_NAME: ev-temp-gha-deploy
+  SSM_DOCUMENT_NAME: ev-temp-deploy
+  RELEASE_FILE: deploy/aws-temp/release.json
+
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+    defaults:
+      run:
+        shell: bash # bash -e -o pipefail
+    outputs:
+      api_digest: ${{ steps.release.outputs.api_digest }}
+      migrate_digest: ${{ steps.release.outputs.migrate_digest }}
+      commit: ${{ steps.release.outputs.commit }}
+      script_sha256: ${{ steps.release.outputs.script_sha256 }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Pinned release manifest
+        id: release
+        run: |
+          fail() { echo "::error::$*"; exit 1; }
+          python3 -I - <<'PY' >"$RUNNER_TEMP/release.env" || fail "release manifest invalid"
+          import json, os, re, sys
+          m = json.load(open(os.environ["RELEASE_FILE"]))
+          need = {"comment", "commit", "publish_run_id", "publish_workflow_path", "api_digest", "migrate_digest"}
+          assert set(m) == need, "unexpected manifest keys"
+          assert re.fullmatch(r"[0-9a-f]{40}", m["commit"])
+          assert re.fullmatch(r"[0-9]{6,20}", m["publish_run_id"])
+          assert m["publish_workflow_path"] == ".github/workflows/publish-images.yml"
+          for k in ("api_digest", "migrate_digest"):
+              assert re.fullmatch(r"sha256:[0-9a-f]{64}", m[k]), k
+          assert m["api_digest"] != m["migrate_digest"]
+          for k in ("commit", "publish_run_id", "api_digest", "migrate_digest"):
+              print(f"{k}={m[k]}")
+          PY
+          cat "$RUNNER_TEMP/release.env" >>"$GITHUB_OUTPUT"
+          . "$RUNNER_TEMP/release.env"
+          echo "script_sha256=$(sha256sum deploy/aws-temp/ev-remote.sh | cut -d' ' -f1)" >>"$GITHUB_OUTPUT"
+          echo "RUN_ID=$publish_run_id" >>"$GITHUB_ENV"; echo "REL_COMMIT=$commit" >>"$GITHUB_ENV"
+          echo "pinned release: commit $commit, publish run $publish_run_id"
+
+      # The ECR tags only say which commit a build was TAGGED with; they prove nothing about CI. The recorded run does.
+      - name: The recorded publish run really succeeded for that commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          fail() { echo "::error::$*"; exit 1; }
+          curl -fsS --max-time 20 -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID" >"$RUNNER_TEMP/run.json" || fail "cannot read the recorded publish run"
+          python3 -I - <<'PY' || fail "the recorded publish run does not match the pinned release"
+          import json, os
+          r = json.load(open(os.path.join(os.environ["RUNNER_TEMP"], "run.json")))
+          assert r["conclusion"] == "success" and r["status"] == "completed", "run not successful"
+          assert r["head_sha"] == os.environ["REL_COMMIT"], "run commit differs"
+          assert r["path"] == ".github/workflows/publish-images.yml", "run workflow differs"
+          PY
+          echo "recorded publish run: success, same commit, publish-images.yml"
+
+      - name: Generated SSM document matches the tracked files
+        run: python3 -I deploy/aws-temp/build-ssm-document.py --check
+
+      - name: Offline tests (mocked, no Docker, no AWS)
+        run: |
+          bash -n deploy/aws-temp/ev-remote.sh
+          bash deploy/aws-temp/test-ev-remote.sh
+          bash deploy/aws-temp/test-ev-deploy.sh
+          bash deploy/aws-temp/test-deploy-static.sh
+
+  deploy:
+    needs: validate
+    if: github.repository == 'jadekhanh/ev-charging-reservation-system' && github.ref == 'refs/heads/feature/cloud-deployment'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: ev-temp-deploy-aws
+    permissions:
+      contents: read
+      id-token: write # only to request the OIDC token for the AWS role
+    defaults:
+      run:
+        shell: bash # bash -e -o pipefail
+    env:
+      API_DIGEST: ${{ needs.validate.outputs.api_digest }}
+      MIGRATE_DIGEST: ${{ needs.validate.outputs.migrate_digest }}
+      REL_COMMIT: ${{ needs.validate.outputs.commit }}
+      SCRIPT_SHA256: ${{ needs.validate.outputs.script_sha256 }}
+      # the TEMPORARY push demonstration always recreates the app container once (same pinned release, real swap)
+      FORCE_RECREATE: ${{ (github.event_name == 'push' || inputs.force_recreate) && 'true' || 'false' }}
+      SCHEMA_ACK: ${{ inputs.schema_ack && 'true' || 'false' }}
+      AWS_DEPLOY_ROLE_ARN: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+      IID: ${{ vars.EC2_INSTANCE_ID }}
+      DOC_VERSION: ${{ vars.SSM_DOCUMENT_VERSION }}
+      DOC_HASH: ${{ vars.SSM_DOCUMENT_HASH }}
+      SITE_HOST: ${{ vars.SITE_HOST }}
+    steps:
+      - name: Preflight (strict validation of every input and variable)
+        run: |
+          fail() { echo "::error::$*"; exit 1; }
+          re() { printf '%s' "$1" | grep -Eq "$2"; }
+          re "$API_DIGEST" '^sha256:[0-9a-f]{64}$' && re "$MIGRATE_DIGEST" '^sha256:[0-9a-f]{64}$' || fail "bad digest from the validated manifest"
+          re "$REL_COMMIT" '^[0-9a-f]{40}$' || fail "bad commit"
+          re "$FORCE_RECREATE" '^(true|false)$' && re "$SCHEMA_ACK" '^(true|false)$' || fail "bad boolean"
+          re "$AWS_DEPLOY_ROLE_ARN" "^arn:aws:iam::[0-9]{12}:role/${EXPECTED_ROLE_NAME}\$" || fail "AWS_DEPLOY_ROLE_ARN is not the expected ${EXPECTED_ROLE_NAME} role"
+          re "$IID" '^i-[0-9a-f]{17}$' || fail "EC2_INSTANCE_ID is not an instance id"
+          re "$DOC_VERSION" '^[0-9]{1,4}$' || fail "SSM_DOCUMENT_VERSION must be the approved numeric document version"
+          re "$DOC_HASH" '^[0-9a-f]{64}$' || fail "SSM_DOCUMENT_HASH must be a sha256"
+          re "$SITE_HOST" '^[a-z0-9][a-z0-9-]{1,40}\.duckdns\.org$' || fail "SITE_HOST is not a duckdns.org host"
+          ACCT="$(printf '%s' "$AWS_DEPLOY_ROLE_ARN" | cut -d: -f5)"
+          echo "::add-mask::$ACCT"; echo "::add-mask::$IID"
+          { echo "ACCT=$ACCT"; echo "SESSION_NAME=deploy-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"; echo "OUT=$RUNNER_TEMP/out"; } >>"$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/out"
+          for t in aws jq python3 curl openssl; do command -v "$t" >/dev/null || fail "missing tool: $t"; done
+          echo "inputs valid: force_recreate=$FORCE_RECREATE schema_ack=$SCHEMA_ACK (account and instance IDs masked)"
+
+      # No retries: a failed assumption stops the job.
+      - name: Assume the deploy role (OIDC, temporary credentials)
+        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4.3.1
+        timeout-minutes: 5
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: us-east-1
+          role-duration-seconds: 1800
+          role-session-name: deploy-${{ github.run_id }}-${{ github.run_attempt }}
+          mask-aws-account-id: "true"
+          disable-retry: "true"
+          role-skip-session-tagging: "true"
+
+      - name: Verify the assumed identity
+        run: |
+          fail() { echo "::error::$*"; exit 1; }
+          arn="$(aws sts get-caller-identity --query Arn --output text)" || fail "sts get-caller-identity failed"
+          [ "$arn" = "arn:aws:sts::${ACCT}:assumed-role/${EXPECTED_ROLE_NAME}/${SESSION_NAME}" ] || fail "unexpected AWS identity"
+          echo "identity ok: assumed-role/${EXPECTED_ROLE_NAME}"
+
+      # The document is pinned by version and content hash, and the role has no permission to change it.
+      - name: Verify the pinned SSM document
+        run: |
+          fail() { echo "::error::$*"; exit 1; }
+          d="$(aws ssm describe-document --name "$SSM_DOCUMENT_NAME" --document-version "$DOC_VERSION" --query 'Document.[Status,DocumentVersion,Hash,HashType,DocumentType,Name]' --output text)" || fail "describe-document failed"
+          [ "$d" = "$(printf 'Active\t%s\t%s\tSha256\tCommand\t%s' "$DOC_VERSION" "$DOC_HASH" "$SSM_DOCUMENT_NAME")" ] || fail "the SSM document is not the approved version/hash"
+          echo "ssm document $SSM_DOCUMENT_NAME version $DOC_VERSION matches the approved hash"
+
+      - name: Verify the release in ECR (same repository, same commit tags)
+        run: |
+          fail() { echo "::error::$*"; exit 1; }
+          check() { # name digest tag-prefix
+            local tags n
+            tags="$(aws ecr describe-images --repository-name "$ECR_REPOSITORY" --image-ids "imageDigest=$2" --query 'imageDetails[0].imageTags' --output json)" || fail "$1 image not found by digest in the approved repository"
+            n="$(jq -r --arg t "$3-$REL_COMMIT" '[.[]|select(. == $t)]|length' <<<"$tags")"
+            [ "$n" = 1 ] || fail "$1 image does not carry the tag $3-<pinned commit>"
+            [ "$(jq -r '[.[]|select(test("^(api|migrate)-[0-9a-f]{40}$"))]|length' <<<"$tags")" = 1 ] || fail "$1 image carries other release tags"
+          }
+          check api "$API_DIGEST" api
+          check migrate "$MIGRATE_DIGEST" migrate
+          echo "both pinned digests are in the approved repository with matching commit tags (tags are not CI proof; see validate job)"
+
+      - name: Verify the target instance
+        run: |
+          fail() { echo "::error::$*"; exit 1; }
+          i="$(aws ec2 describe-instances --instance-ids "$IID" --query 'Reservations[0].Instances[0].[State.Name,Tags[?Key==`Project`]|[0].Value,IamInstanceProfile.Arn]' --output text)" || fail "describe-instances failed"
+          printf '%s' "$i" | grep -Eq "^running[[:space:]]ev-temp-deploy[[:space:]]arn:aws:iam::[0-9]{12}:instance-profile/ev-temp-instance\$" || fail "target instance is not the running tagged ev-temp instance"
+          p="$(aws ssm describe-instance-information --filters "Key=InstanceIds,Values=$IID" --query 'InstanceInformationList[0].PingStatus' --output text)" || fail "describe-instance-information failed"
+          [ "$p" = Online ] || fail "SSM agent is not Online"
+          echo "target instance running, tagged, SSM Online (the host re-checks its own id, expiry, capacity and state)"
+
+      - name: Run the pinned SSM document (one attempt, no retries)
+        id: run
+        timeout-minutes: 25
+        run: |
+          fail() { echo "::error::$*"; exit 1; }
+          params="$(jq -cn --arg a "$API_DIGEST" --arg m "$MIGRATE_DIGEST" --arg i "$IID" --arg f "$FORCE_RECREATE" --arg s "$SCHEMA_ACK" \
+            '{apiDigest:[$a],migrateDigest:[$m],instanceId:[$i],forceRecreate:[$f],schemaAck:[$s]}')" || fail "could not build the parameters"
+          CID="$(aws ssm send-command --instance-ids "$IID" --document-name "$SSM_DOCUMENT_NAME" --document-version "$DOC_VERSION" \
+                  --parameters "$params" --timeout-seconds 120 --comment "deploy $GITHUB_RUN_ID" --query 'Command.CommandId' --output text)" || fail "send-command failed"
+          printf '%s' "$CID" | grep -Eq '^[0-9a-f-]{36}$' || fail "unexpected command id"
+          echo "command sent (id withheld from logs)"
+          status=Pending
+          for n in $(seq 1 150); do
+            sleep 8
+            if st="$(aws ssm get-command-invocation --command-id "$CID" --instance-id "$IID" --query Status --output text 2>/dev/null)"; then status="$st"; fi
+            case "$status" in Pending|InProgress|Delayed) continue ;; *) break ;; esac
+          done
+          aws ssm get-command-invocation --command-id "$CID" --instance-id "$IID" --query StandardOutputContent --output text >"$RUNNER_TEMP/host-output.txt" || : >"$RUNNER_TEMP/host-output.txt"
+          echo "SSM status: $status"
+          # only whitelisted lines ever reach the log or the summary; stderr is never fetched
+          grep -E '^EVDEPLOY\|[a-z_0-9]+=[A-Za-z0-9:._/ -]{0,120}$' "$RUNNER_TEMP/host-output.txt" >"$OUT/host.txt" || : >"$OUT/host.txt"
+          { echo '### Host result'; echo '```'; cat "$OUT/host.txt"; echo '```'; } >>"$GITHUB_STEP_SUMMARY"
+          cat "$OUT/host.txt"
+          rm -f "$RUNNER_TEMP/host-output.txt"
+          [ "$status" = Success ] || fail "the host command did not succeed (status $status); see the whitelisted result above"
+          grep -qx 'EVDEPLOY|result=ok' "$OUT/host.txt" || fail "the host did not report result=ok"
+          grep -qx "EVDEPLOY|requested_app=$API_DIGEST" "$OUT/host.txt" && grep -qx "EVDEPLOY|requested_migrate=$MIGRATE_DIGEST" "$OUT/host.txt" || fail "the host reported different digests"
+          grep -qx "EVDEPLOY|script_sha256=$SCRIPT_SHA256" "$OUT/host.txt" || fail "the host script hash differs from the reviewed commit"
+
+      - name: Verify the public endpoint (normal TLS verification, no -k)
+        run: |
+          fail() { echo "::error::$*"; exit 1; }
+          ok=0
+          for n in $(seq 1 18); do
+            if [ "$(curl -sS -o /dev/null -w '%{http_code}' --max-time 10 "https://$SITE_HOST/readyz" 2>/dev/null)" = 200 ]; then ok=1; break; fi
+            sleep 5
+          done
+          [ "$ok" = 1 ] || fail "https readyz is not 200"
+          [ "$(curl -sS -o /dev/null -w '%{http_code}' --max-time 10 "https://$SITE_HOST/healthz")" = 200 ] || fail "healthz not 200"
+          [ "$(curl -sS -o /dev/null -w '%{http_code}' --max-time 10 "https://$SITE_HOST/api/auth/me")" = 401 ] || fail "unauthenticated /api/auth/me is not 401"
+          [ "$(curl -sS -o /dev/null -w '%{http_code}' --max-time 10 "http://$SITE_HOST/healthz")" = 308 ] || fail "http is not redirected with 308"
+          echo | openssl s_client -connect "$SITE_HOST:443" -servername "$SITE_HOST" -verify_return_error -verify_hostname "$SITE_HOST" 2>/dev/null | openssl x509 -noout -checkend 1209600 >/dev/null || fail "certificate untrusted or expires within 14 days"
+          echo "public endpoint ok: readyz/healthz 200, auth 401, http 308, certificate trusted"
