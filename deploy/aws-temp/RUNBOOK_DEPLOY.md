@@ -24,13 +24,14 @@ CI-verification evidence: `release.json` records the publish run; the `validate`
 completed successfully for that commit. Matching `api-<sha>` / `migrate-<sha>` ECR tags only show which commit an image
 was tagged with; they are not proof that CI verified it.
 
-## One-time manual steps (in this order; each needs your approval)
+## One-time manual steps (historical record; in the order they were done, each with explicit approval)
+These steps describe how the temporary environment was built. The objects they create were deleted on 2026-12-18, and the account-specific JSON drafts and helper scripts they mention were private, untracked and are not in the repository, so the procedure cannot be replayed from this repository alone.
 1. **GitHub** (repository Settings, Environments): create `ev-temp-deploy-aws`; required reviewer = you; do not allow admin bypass;
    deployment branches = selected branch `feature/cloud-deployment` only. Add variables (not secrets):
    `AWS_DEPLOY_ROLE_ARN`, `EC2_INSTANCE_ID`, `SSM_DOCUMENT_VERSION`, `SSM_DOCUMENT_HASH`, `SITE_HOST` (`<name>.duckdns.org`).
    The last two of the AWS values are filled after steps 3 and 4.
 2. **Permissions boundary** `ev-temp-boundary` v2 (console, admin; `ev-deploy` is denied policy edits): IAM > Policies >
-   `ev-temp-boundary` > Edit > JSON > paste `STEP_7_DRAFTS/h8/boundary-v2.json` (untracked draft: it contains the account ID).
+   `ev-temp-boundary` > Edit > JSON > paste the boundary v2 JSON (a private draft containing the account ID; it was never committed).
    It only adds three statements (see "IAM changes"). Set as default version.
 3. **SSM document** (console, no permission-set change): Systems Manager > Documents > Create document > Command or Session:
    name `ev-temp-deploy`, target type none, content format **JSON**, paste the whole `ssm-document-ev-temp-deploy.json`,
@@ -39,10 +40,10 @@ was tagged with; they are not proof that CI verified it.
    (status Active, hash type Sha256). Store version and hash as `SSM_DOCUMENT_VERSION` / `SSM_DOCUMENT_HASH`.
    If the document ever changes, create a NEW version, review it, and update both variables; the workflow refuses anything else.
 4. **Role** (by `ev-deploy`, after the boundary is v2): create `ev-temp-gha-deploy` with trust
-   `trust-github-oidc-deploy.json`, boundary `ev-temp-boundary`, tag `Project=ev-temp-deploy`, max session 3600, inline policy
-   `deploy-run-command` = `role-gha-deploy.json`. Read back and compare with the files. Put its ARN into `AWS_DEPLOY_ROLE_ARN`.
+   the GitHub OIDC trust document (private draft), boundary `ev-temp-boundary`, tag `Project=ev-temp-deploy`, max session 3600, inline policy
+   `deploy-run-command` = the role policy described under "IAM changes (exact)" (private draft). Read back and compare with the drafts. Put its ARN into `AWS_DEPLOY_ROLE_ARN`.
 5. **Install on the host** (hash-verified packer, as in Task 7.H; no container is touched):
-   `python3 -I STEP_7_DRAFTS/h/deploy-pack.py <prefix> deploy/aws-temp/ev-remote.sh` and send the payloads in order with `ev-deploy`
+   a private hash-verified chunk packer (not in the repository) turned `deploy/aws-temp/ev-remote.sh` into bounded payloads, which were sent in order with `ev-deploy`
    (`ev-remote.sh` is the ONLY host file that changes; compose, Caddyfile hashes already equal the tracked files).
    Then create `/opt/ev-temp/release.conf` once, as root, with the running release (registry contains the account ID, so it is
    typed on the host, never committed): `/opt/ev-temp/ev-remote.sh init-release <registry>/ev-temp-evcharging <api-digest> <migrate-digest>`.
@@ -50,7 +51,7 @@ was tagged with; they are not proof that CI verified it.
 6. Commit and push the files (explicit approval). Done in Task 8.A (commit `e986758`); the demonstration ran through a temporary `push` trigger,
    which was removed afterwards. The workflow is now `workflow_dispatch` only.
 
-## Status (Task 8.A, final)
+## Status (Task 8.A, final; updated after PR #1 and teardown)
 **Verified live (2026-12-18, run 50225880045, same-release redeploy):** `validate`, the environment approval, the first OIDC assumption of
 `ev-temp-gha-deploy`, the document version/hash pin, the ECR digest/tag check, the target check, one SSM run of document `ev-temp-deploy` v1 with
 `forceRecreate=true`, `schemaAck=false`, no pending migrations, one app-only recreation (new app container id; postgres, redis and caddy unchanged),
@@ -62,9 +63,11 @@ so a cross-version run is currently impossible without publishing another image.
 Also unverified at runtime: the SSM parameter patterns rejecting bad input (only the script's own validation is tested), the workflow log text (public logs
 need authentication to read through the API), and the length of the app restart outage during the run.
 
-**`workflow_dispatch` limitation:** GitHub starts `workflow_dispatch` only for workflow files on the default branch. `main` has no `.github/`, so this
-workflow cannot be run again until it is merged (no merge was done). Adding a `push` trigger again needs a new approval and a new commit; each push to
-the workflow file would then queue a run that waits for the environment reviewer.
+**`workflow_dispatch` after PR #1.** GitHub starts `workflow_dispatch` only for workflow files on the default branch. The workflows reached `main` with PR #1
+(merge commit `81a4a9e`), so `deploy-ec2` can now be dispatched manually. It cannot succeed: the protected environment, its variables, the OIDC role and provider, the SSM
+document, the permissions boundary, the registry and the instance were all deleted on 2026-12-18. A dispatch would not find the environment's protection rules (GitHub
+would create an unprotected environment of that name), so recreating the infrastructure requires restoring the approval gate (required reviewer, no admin bypass, branch rule),
+the scoped OIDC role with its boundary, and the pinned SSM document **before** the first dispatch. Do not dispatch this workflow without explicit approval.
 
 ## Host deployment state machine (`ev-remote.sh deploy`)
 Lock (`flock`) -> state gate -> preflight (instance id, >= 6 h to expiry, MemAvailable >= 800 MiB, swap <= 300 MiB, root free >= 8 GiB,
@@ -162,7 +165,7 @@ Also compare each of postgres, redis and caddy `started` time with `AT` in `depl
 | `preparing` | script died during pull; nothing changed | E == R == C? | if yes: checklist, clear as `aborted`; else treat as `config_switched` |
 | `config_switched` | died after the image lines changed, before the swap; E may name the NEW release while R is the old one | compare E, R, C | `set_images` back to C's digests (R unchanged), `check`, schema status, checklist, clear as `aborted` |
 | `backup` | died while dumping before any migration | as above, plus `ls -l backups` | a partial file that fails `gzip -t` and is newer than `AT` may be removed (it is not the database); then as `config_switched` |
-| `migrating`, `failed_migration` | **schema unknown.** The migration may be partly or fully applied | Step 0 (migrate container!), then `migrate status` with the NEW migrate image | **Do not clear while status is not `up to date`.** Pending only (nothing applied): restore E to C, clear `aborted`. Up to date: migrations are applied, handle as `failed_app_schema_changed`. Failed/unfinished migration (`failed`, P3009, divergent): STOP; resolve it with the Prisma procedure (`migrate resolve`, see README "Release") under a separate approval. Restoring the pre-migrate dump is a manual, destructive decision for a person; it is never automatic and never done by deleting volumes |
+| `migrating`, `failed_migration` | **schema unknown.** The migration may be partly or fully applied | Step 0 (migrate container!), then `migrate status` with the NEW migrate image | **Do not clear while status is not `up to date`.** Pending only (nothing applied): restore E to C, clear `aborted`. Up to date: migrations are applied, handle as `failed_app_schema_changed`. Failed/unfinished migration (`failed`, P3009, divergent): STOP; resolve it with the Prisma procedure (`migrate resolve`, see docs/operations.md "Container release") under a separate approval. Restoring the pre-migrate dump is a manual, destructive decision for a person; it is never automatic and never done by deleting volumes |
 | `swapping` | died during `up`; the app may be old, new, absent or restarting | R, health, E vs C, schema status for both migrate images | if schema is unchanged (status up to date for the old AND new migrate image): either accept the new release (set C = R, clear `verified`) or `set_images` to C, recreate app, checklist, clear `aborted`. Otherwise fix forward |
 | `rolling_back`, `failed_rollback` | the one rollback attempt did not finish or failed; the app may be down | `docker logs --tail 50 $($DC ps -q app)` (application logs carry no secrets by design), E, R, schema status | find the cause first; one manual `up --force-recreate app` with the previous images only if schema is known unchanged; no loops |
 | `failed_config_unknown` | the previous image lines could not be verified after a failure | `check`, E, C | `set_images` to C, `check` must pass, then checklist |
@@ -178,7 +181,7 @@ Also compare each of postgres, redis and caddy `started` time with `AT` in `depl
 * **Interrupted runs are untested:** the blocking of leftover in-flight states is mocked; killing the script mid-run, the real `flock` release after a kill, and a child process keeping the lock file descriptor open are not exercised.
 * Recovery procedures themselves are unexercised (see the evidence note at the top of this section).
 
-## IAM changes (exact)
+## IAM changes (exact; historical, these objects no longer exist)
 Role `ev-temp-gha-deploy` (inline `deploy-run-command`): Allow `ssm:SendCommand` on the one instance (condition `ssm:resourceTag/Project=ev-temp-deploy`);
 `ssm:SendCommand` and `ssm:DescribeDocument` on `document/ev-temp-deploy`; `ssm:GetCommandInvocation`, `ssm:DescribeInstanceInformation`,
 `ec2:DescribeInstances` on `*` (no resource-level support, as far as the Service Authorization Reference shows; not re-verified here);
@@ -189,9 +192,10 @@ widening it grants nothing to `ev-temp-instance` or `ev-temp-gha-publish` (their
 outside the ceiling. `GetCommandInvocation` on `*` lets the role read command results of other commands in the account; results here contain no secrets by design.
 No change to the `EvTempDeploy` permission set.
 
-## Teardown additions
-Delete role `ev-temp-gha-deploy` (inline policy first), the SSM document `ev-temp-deploy`, the GitHub environment `ev-temp-deploy-aws`, then the boundary last
-(as before). `/opt/ev-temp/{release.conf,deploy.state,backups}` die with the instance.
+## Teardown (completed 2026-12-18)
+The role `ev-temp-gha-deploy` (inline policy first), the SSM document `ev-temp-deploy`, the GitHub environment `ev-temp-deploy-aws` and the boundary (last) were deleted as planned,
+after the instance was terminated. `/opt/ev-temp/{release.conf,deploy.state,backups}` died with the instance (backups never existed: no migration was applied). The full record is in
+[docs/deployment/EVIDENCE.md](../../docs/deployment/EVIDENCE.md#10-decommission-status). Final billed amounts and DNS-provider token rotation are unconfirmed.
 
 ## Limits
 Single instance, one brief 502 window while the app restarts (about 1 s measured in Task 7); not zero-downtime. The host checks hashes of the script, both
