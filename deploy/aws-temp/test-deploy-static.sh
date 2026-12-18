@@ -50,7 +50,7 @@ YAMLCHK='require "yaml"; w = YAML.load_file(ARGV[0]); on = w[true] || w["on"]; j
 errs = []
 errs << "no workflow_dispatch" unless on.key?("workflow_dispatch")
 errs << "pull_request trigger present" if on.key?("pull_request") || on.key?("pull_request_target")
-errs << "push trigger must be limited to the feature branch and the workflow file" unless on["push"].nil? || (on["push"]["branches"] == ["feature/cloud-deployment"] && on["push"]["paths"] == [".github/workflows/deploy-ec2.yml"])
+errs << "workflow_dispatch must be the ONLY trigger" unless on.keys == ["workflow_dispatch"]
 errs << "top-level permissions must be contents: read only" unless w["permissions"] == {"contents" => "read"}
 errs << "concurrency group missing or cancels" unless w["concurrency"] && w["concurrency"]["group"] == "deploy-ev-temp" && w["concurrency"]["cancel-in-progress"] == false
 errs << "jobs must be validate and deploy" unless j.keys == ["validate", "deploy"]
@@ -72,7 +72,7 @@ chk "workflow has no secrets context and no set -x" bash -c "! grep -Eq 'secrets
 chk "workflow prints host output only through the whitelist" bash -c "grep -q \"grep -E '^EVDEPLOY\" $WF && ! grep -q 'StandardErrorContent' $WF"
 chk "no -k / --insecure in the workflow" bash -c "! grep -Eq 'curl[^|]* (-k|--insecure)( |\$)' $WF"
 chk "workflow paths exist as tracked files" bash -c "for p in \$(grep -oE 'deploy/aws-temp/[A-Za-z0-9_.-]+' $WF | sort -u); do [ -f \"\$p\" ] || { echo missing \$p; exit 1; }; done"
-chk "push-trigger path equals this workflow's own path" bash -c "grep -q '\\[\".github/workflows/deploy-ec2.yml\"\\]' $WF"
+chk "no push trigger and no demo wording left in the workflow" bash -c "! grep -Eiq '^[[:space:]]*push:|TEMPORARY \\(|github.event_name' $WF"
 chk "referenced publish workflow exists" test -f .github/workflows/publish-images.yml
 chk "workflow names the same environment variables the runbook documents" bash -c "for v in AWS_DEPLOY_ROLE_ARN EC2_INSTANCE_ID SSM_DOCUMENT_VERSION SSM_DOCUMENT_HASH SITE_HOST; do grep -q \$v $WF && grep -q \$v deploy/aws-temp/RUNBOOK_DEPLOY.md || exit 1; done"
 

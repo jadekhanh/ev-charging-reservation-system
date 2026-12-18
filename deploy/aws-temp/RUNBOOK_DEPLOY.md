@@ -43,15 +43,24 @@ was tagged with; they are not proof that CI verified it.
    Then create `/opt/ev-temp/release.conf` once, as root, with the running release (registry contains the account ID, so it is
    typed on the host, never committed): `/opt/ev-temp/ev-remote.sh init-release <registry>/ev-temp-evcharging <api-digest> <migrate-digest>`.
    It refuses unless the running app container uses exactly that image.
-6. Commit and push the files (explicit approval). The temporary `push` trigger starts `validate`; `deploy` then waits for your approval
-   in the environment. After the demonstration, remove the `push:` block in a second commit (same as `publish-images.yml`).
+6. Commit and push the files (explicit approval). Done in Task 8.A (commit `e986758`); the demonstration ran through a temporary `push` trigger,
+   which was removed afterwards. The workflow is now `workflow_dispatch` only.
 
-## The demonstration
-Pinned release = the one already running (API `55cd8661...`, migration `d70afb6b...`, commit `4a44744`). The temporary `push` run sets
-`force_recreate=true`, so the host recreates the app container once from the same digests (real swap, same as the Task 7 restart test).
-A normal `workflow_dispatch` run (possible only once the file is on the default branch) defaults to `false` and ends as `already_current`.
-No pending migrations may exist: the host aborts if `migrate status` is not up to date and `schema_ack` is false. One live run is enough;
-concurrency, lock, failure and rollback paths are covered by the offline tests, not by extra live deployments.
+## Status (Task 8.A, final)
+**Verified live (2026-12-18, run 50225880045, same-release redeploy):** `validate`, the environment approval, the first OIDC assumption of
+`ev-temp-gha-deploy`, the document version/hash pin, the ECR digest/tag check, the target check, one SSM run of document `ev-temp-deploy` v1 with
+`forceRecreate=true`, `schemaAck=false`, no pending migrations, one app-only recreation (new app container id; postgres, redis and caddy unchanged),
+the post-checks and the public HTTPS check. Release = the one already running (API `55cd8661...`, migration `d70afb6b...`, commit `4a44744`).
+
+**NOT verified live (offline mocked tests only):** a deployment of a different release (cross-version), a live rollback, a migration-bearing
+deployment (backup, migrate, `schema_ack` path), the lock-held refusal, the failure and abort paths, and the host-hash refusal. ECR holds only one release,
+so a cross-version run is currently impossible without publishing another image.
+Also unverified at runtime: the SSM parameter patterns rejecting bad input (only the script's own validation is tested), the workflow log text (public logs
+need authentication to read through the API), and the length of the app restart outage during the run.
+
+**`workflow_dispatch` limitation:** GitHub starts `workflow_dispatch` only for workflow files on the default branch. `main` has no `.github/`, so this
+workflow cannot be run again until it is merged (no merge was done). Adding a `push` trigger again needs a new approval and a new commit; each push to
+the workflow file would then queue a run that waits for the environment reviewer.
 
 ## Host deployment state machine (`ev-remote.sh deploy`)
 Lock (`flock`) -> state gate -> preflight (instance id, >= 6 h to expiry, MemAvailable >= 800 MiB, swap <= 300 MiB, root free >= 8 GiB,

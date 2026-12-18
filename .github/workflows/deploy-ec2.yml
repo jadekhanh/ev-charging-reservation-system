@@ -11,9 +11,10 @@
 # recorded there). There are no digest inputs. The host verifies the sha256 of its installed script and configuration
 # BEFORE running them and holds a lock; this workflow's concurrency group is only the first line of defence.
 #
-# TRIGGER: workflow_dispatch. GitHub offers it only for workflow files on the default branch (main has none), so the
-# TEMPORARY push trigger below lets the reviewer-gated demonstration run from feature/cloud-deployment. REMOVE the
-# push trigger after the demonstration (as was done for publish-images.yml).
+# TRIGGER: workflow_dispatch only. GitHub offers (and accepts) workflow_dispatch only for workflow files that exist on the
+# default branch. This file exists only on feature/cloud-deployment (main has no .github/), so it CANNOT be started until it
+# is merged. It ran once, in Task 8.A, through a temporary push trigger that has been removed (run 50225880045, commit
+# e986758: same-release redeploy). Do not re-add a push trigger without a new approval.
 #
 # Environment ev-temp-deploy-aws must define the variables (not secrets): AWS_DEPLOY_ROLE_ARN, EC2_INSTANCE_ID,
 # SSM_DOCUMENT_VERSION, SSM_DOCUMENT_HASH, SITE_HOST. This is a PUBLIC repository: logs are public, so the account
@@ -24,17 +25,13 @@ on:
   workflow_dispatch:
     inputs:
       force_recreate:
-        description: "Recreate the app container even if the image is unchanged (the demonstration uses this)"
+        description: "Recreate the app container even if the image is unchanged"
         type: boolean
         default: false
       schema_ack:
         description: "Operator ASSERTION (not proof) that the previous app works on a new schema; needed only to apply pending migrations"
         type: boolean
         default: false
-  # TEMPORARY (demonstration only, remove afterwards):
-  push:
-    branches: [feature/cloud-deployment]
-    paths: [".github/workflows/deploy-ec2.yml"]
 
 permissions:
   contents: read
@@ -139,8 +136,7 @@ jobs:
       MIGRATE_DIGEST: ${{ needs.validate.outputs.migrate_digest }}
       REL_COMMIT: ${{ needs.validate.outputs.commit }}
       SCRIPT_SHA256: ${{ needs.validate.outputs.script_sha256 }}
-      # the TEMPORARY push demonstration always recreates the app container once (same pinned release, real swap)
-      FORCE_RECREATE: ${{ (github.event_name == 'push' || inputs.force_recreate) && 'true' || 'false' }}
+      FORCE_RECREATE: ${{ inputs.force_recreate && 'true' || 'false' }}
       SCHEMA_ACK: ${{ inputs.schema_ack && 'true' || 'false' }}
       AWS_DEPLOY_ROLE_ARN: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
       IID: ${{ vars.EC2_INSTANCE_ID }}
