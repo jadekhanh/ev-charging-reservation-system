@@ -87,10 +87,92 @@ migrate image -> (pending: needs `schema_ack`, backup, migrate) -> `up -d --no-d
 | postgres/redis/caddy changed during the run, or resource stop condition | failed, no rollback | `failed_infra` / `failed_resources` (blocks) | new | unchanged |
 
 `schema_ack` is an operator assertion that the previous app still works on the new schema; it is not proof and never triggers a rollback.
-Rollback happens only when no migration was applied by this run (schema identical by construction). A blocked state needs a person: inspect
-`/opt/ev-temp/deploy.state`, the containers and the database, then set the state file to a terminal value deliberately (or reinstall).
+Rollback happens only when no migration was applied by this run (schema identical by construction). A blocked state needs a person: follow
+"Recovery by state" below (diagnose, reconcile, checklist, then clear).
 Backups: before applying future pending migrations the script writes one `pre-migrate-<time>.sql.gz` to `/opt/ev-temp/backups` (mode 600).
 There is no retention, rotation or pruning, and no automated restore; a restore is a manual, approved, destructive action. Images are not pruned.
+
+## Recovery by state (manual; read this before touching a blocked host)
+**Evidence level of this section:** the states and their blocking behaviour are covered by mocked tests (`test-ev-deploy.sh`, 114 checks); only the
+`verified` path ran live (run 50225880045). **None of the recovery procedures below has been executed**, neither live nor mocked. The commands are plain
+docker/compose/shell, run by a person as root on the host (SSM `AWS-RunShellScript` with `ev-deploy`, never the workflow role). Nothing here is automatic.
+
+Setup for every command below (all run in `/opt/ev-temp`; the script functions are safe to `source`, `main` does not run when sourced):
+```
+cd /opt/ev-temp
+DC="docker compose -p ev-temp -f docker-compose.prod.yml -f docker-compose.remote.yml --env-file .env.production"
+```
+Never run `$DC config` without `-q` (it prints resolved secrets) and never `cat .env.production`. Output of the commands below contains no secret
+(image references, digests, container ids, health), but it does contain the account-specific registry name: keep it out of public places.
+
+### Step 0: prove that nothing is still running (mandatory, before any change)
+```
+pgrep -af 'ev-remote.sh' ; pgrep -af 'prisma' ; docker ps -a --format '{{.Names}} | {{.Status}} | {{.Image}}' | grep -i migrate || echo "no migrate container"
+flock -n /run/lock/ev-temp-deploy.lock true && echo "deploy lock free" || echo "LOCK HELD: stop"
+```
+and, from your workstation with `ev-readonly`: `aws ssm list-commands --filters key=DocumentName,value=ev-temp-deploy --query 'Commands[?Status==`InProgress`||Status==`Pending`||Status==`Delayed`]'`
+must be empty. Any running `ev-remote.sh deploy`, any migrate container, a held lock or an in-progress command means: **stop, wait, repeat**. The SSM document
+limits execution to 1200 s; after that SSM kills the script, but a migration container it started may keep running (see "Known gaps").
+
+### Step 1: diagnose (read-only)
+```
+cat deploy.state release.conf                                           # state, schema, release record (no secrets)
+grep -E '^(APP_IMAGE|MIGRATE_IMAGE)=' .env.production                   # E: configured images
+docker inspect --format '{{.Config.Image}} | {{.State.Status}} | started {{.State.StartedAt}}' $($DC ps -q app)   # R: running app image
+docker ps --format '{{.Names}} | {{.Status}}' | sort                    # health of all four containers
+for s in postgres redis caddy; do docker inspect --format '{{.Name}} started {{.State.StartedAt}}' $($DC ps -q $s); done
+$DC exec -T app node -e 'fetch("http://127.0.0.1:5000/readyz").then(r=>{console.log("readyz",r.status);process.exit(r.ok?0:1)}).catch(()=>{console.log("readyz failed");process.exit(1)})'
+docker volume ls -q | sort                                              # pgdata and the caddy data volumes must be present
+ls -l backups 2>&1                                                      # pre-migrate backups, if any
+./ev-remote.sh check                                                    # configuration valid, exactly 5 digest-pinned images, equal to release.conf
+```
+Schema (read-only; the same status call the deploy makes, run with the migrate image currently named in `.env.production`):
+`$DC --profile release run --rm --no-deps --pull never migrate migrate status` must say `Database schema is up to date!` (exit 0). Anything else (pending,
+failed migration, connection error, divergent history) means the schema is NOT known-good.
+
+**Three records must agree before a state may be cleared:** E (the two image lines), R (the running app image) and C (`release.conf` APP/MIGRATE digests).
+`./ev-remote.sh check` proves E equals C (it compares the configured images with `release.conf`); compare R with E by eye (digest after `@`).
+Also compare each of postgres, redis and caddy `started` time with `AT` in `deploy.state`: if any is newer, infrastructure was restarted during the run.
+
+### How to reconcile E, R and C (after Step 0 and 1)
+* **Set E (image lines) to chosen digests** (atomic, validated, every other line copied unchanged, mode 600):
+  `bash -c 'set -e; cd /opt/ev-temp; . ./ev-remote.sh; set_images sha256:<app-digest> sha256:<migrate-digest>'` then `./ev-remote.sh check` (it compares with C, so it passes only when E == C).
+* **Advance C to the release that is actually running and accepted** (typed by hand from the image lines; keep the registry line; current becomes previous):
+  write `release.conf` as `REGISTRY=<unchanged>`, `APP_DIGEST`, `MIGRATE_DIGEST`, `PREV_APP_DIGEST`, `PREV_MIGRATE_DIGEST` to a temp file with `umask 077`, `chmod 600`, `mv` it over `release.conf`.
+  The next `./ev-remote.sh <any command>` validates it with the strict parser (bad keys or digests abort). Never `source` it.
+* **Recreate only the app** (never postgres, redis or caddy): `$DC up -d --pull never --no-deps --force-recreate app`, then wait for `healthy` and `readyz 200`.
+* **Clear the state** only after the checklist below: `bash -c 'set -e; cd /opt/ev-temp; . ./ev-remote.sh; NEW_APP=; NEW_MIG=; write_state <aborted|verified> <none|applied>'`.
+  Use `verified` when C was advanced to the running release, `aborted` when E was restored to the previous release. The next deploy preflight re-checks everything anyway.
+
+### Checklist before clearing ANY blocking state (all must hold; otherwise do not clear)
+1. Step 0 passed (nothing running, lock free, no command in progress).
+2. **Schema known and compatible:** `migrate status` is `up to date` for the migrate image whose release you keep; if a migration was applied, the app you keep is that release's app (or you have a documented, separately approved decision that the other app works on the new schema: `schema_ack` is an assertion, not proof).
+3. **Infrastructure healthy:** postgres, redis `healthy`, caddy up, only caddy publishes ports (80, 443), volumes present, and the three infrastructure containers not restarted since `AT` unless you understand why.
+4. **Application ready:** the app is `healthy` and `readyz` is 200 internally; from outside, `https://<SITE_HOST>/readyz` is 200 with normal TLS verification.
+5. **Release metadata consistent:** E == R == C (see above) and `./ev-remote.sh check` passes.
+6. If anything is unknown (schema, configuration, which image runs), **do not clear**: leave the state blocking and escalate.
+
+### Per state
+| State (blocks the next deploy) | What it usually means | Diagnose | Safe action |
+|---|---|---|---|
+| `preparing` | script died during pull; nothing changed | E == R == C? | if yes: checklist, clear as `aborted`; else treat as `config_switched` |
+| `config_switched` | died after the image lines changed, before the swap; E may name the NEW release while R is the old one | compare E, R, C | `set_images` back to C's digests (R unchanged), `check`, schema status, checklist, clear as `aborted` |
+| `backup` | died while dumping before any migration | as above, plus `ls -l backups` | a partial file that fails `gzip -t` and is newer than `AT` may be removed (it is not the database); then as `config_switched` |
+| `migrating`, `failed_migration` | **schema unknown.** The migration may be partly or fully applied | Step 0 (migrate container!), then `migrate status` with the NEW migrate image | **Do not clear while status is not `up to date`.** Pending only (nothing applied): restore E to C, clear `aborted`. Up to date: migrations are applied, handle as `failed_app_schema_changed`. Failed/unfinished migration (`failed`, P3009, divergent): STOP; resolve it with the Prisma procedure (`migrate resolve`, see README "Release") under a separate approval. Restoring the pre-migrate dump is a manual, destructive decision for a person; it is never automatic and never done by deleting volumes |
+| `swapping` | died during `up`; the app may be old, new, absent or restarting | R, health, E vs C, schema status for both migrate images | if schema is unchanged (status up to date for the old AND new migrate image): either accept the new release (set C = R, clear `verified`) or `set_images` to C, recreate app, checklist, clear `aborted`. Otherwise fix forward |
+| `rolling_back`, `failed_rollback` | the one rollback attempt did not finish or failed; the app may be down | `docker logs --tail 50 $($DC ps -q app)` (application logs carry no secrets by design), E, R, schema status | find the cause first; one manual `up --force-recreate app` with the previous images only if schema is known unchanged; no loops |
+| `failed_config_unknown` | the previous image lines could not be verified after a failure | `check`, E, C | `set_images` to C, `check` must pass, then checklist |
+| `failed_app_same_image` | forced recreate of the unchanged image is unhealthy | app logs, dependency health | fix the cause, one recreate, readyz 200, checklist, clear `aborted` |
+| `failed_app_schema_changed` | migrations were applied, the new app is not healthy; E is new, C is old | logs, schema status, E vs C | prefer fix-forward (new release). Running the old app on the new schema is allowed only after a separate, explicit compatibility decision. If the app becomes healthy on the new release: set C = R, clear `verified applied` |
+| `failed_infra` | postgres/redis/caddy changed during the run, or a port is published | start times vs `AT`, volumes, ports, public TLS | confirm data volumes and certificate volume exist and services are healthy; if R is the new release and ready: set C = R, clear `verified`. Never `down -v` or remove volumes |
+| `failed_resources` | a resource stop condition tripped after the swap | `./ev-remote.sh measure recovery 3 5` (read-only) | if clean and R is the accepted release: set C = R, clear `verified`; if OOM evidence or low memory persists, leave blocked |
+| `rolled_back` (does NOT block) | previous release restored automatically; the workflow run still failed | E == R == C | no action beyond the checklist; investigate why the new release failed before trying again |
+
+### Known gaps (unchanged by this patch)
+* **No migration timeout.** `ev-remote.sh` starts the migrate container with no timeout of its own (carried over from Task 7). The only bound is the SSM document's 1200 s execution limit, after which SSM kills the script but may leave the migration container running. Hence Step 0.
+* **Downgrade or divergent history is unverified.** Running an older migrate image against a database that already holds newer migrations is expected to be classified as `error` by `classify_status` and abort before the swap, but this was not tested against Prisma's real output, neither mocked with its text nor live.
+* **Interrupted runs are untested:** the blocking of leftover in-flight states is mocked; killing the script mid-run, the real `flock` release after a kill, and a child process keeping the lock file descriptor open are not exercised.
+* Recovery procedures themselves are unexercised (see the evidence note at the top of this section).
 
 ## IAM changes (exact)
 Role `ev-temp-gha-deploy` (inline `deploy-run-command`): Allow `ssm:SendCommand` on the one instance (condition `ssm:resourceTag/Project=ev-temp-deploy`);
