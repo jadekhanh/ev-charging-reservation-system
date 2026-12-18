@@ -48,8 +48,10 @@ npm install
 
 ### Start infrastructure (terminal 1)
 ```
-docker compose --env-file .env.local up -d
+docker compose --env-file .env.local up -d postgres redis
 ```
+
+This starts only PostgreSQL and Redis, so the Dockerized backend does not run alongside `npm run dev`. Running `up -d` with no service names starts the full stack, including the backend container on host port 5001.
 
 To stop containers:
 
@@ -67,7 +69,7 @@ ALLOW_DEV_SEED=1 npm run db:seed
 npm run dev
 ```
 
-The Node server listens on `PORT` (5000 in the example above). When the application runs inside Docker Compose, the container's port 5000 is published on host port **5001**.
+The local server (`npm run dev`) listens on `PORT` (5000 in the example above). When the application runs inside Docker Compose, the container's port 5000 is published on host port **5001**.
 The seed wipes all tables and its users cannot log in (see [engineering-design.md](engineering-design.md#data-model)).
 
 ## Running the tests

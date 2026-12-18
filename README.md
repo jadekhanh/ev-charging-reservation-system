@@ -48,7 +48,7 @@ Each feature is a module (`routes` → `controller` → `service`, plus Zod sche
 | `/api/billing` | Pricing rules, estimates, payments, retries, refunds |
 | `/api/notifications` | List and mark as read |
 
-All routes need a JWT except register, login and the `/healthz` and `/readyz` probes ([API overview](docs/engineering-design.md#api-overview)).
+All routes need a JWT except register, login, the `/healthz` and `/readyz` probes and, when Swagger is enabled, `/api-docs` ([API overview](docs/engineering-design.md#api-overview)).
 
 ## Cloud deployment (temporary, decommissioned)
 
@@ -112,10 +112,10 @@ Requires Node.js, Docker and Docker Compose. Full instructions and every environ
 ```
 cp .env.example .env.local        # set JWT_SECRET (for example: openssl rand -hex 32); do not name the file .env
 npm install
-docker compose --env-file .env.local up -d
+docker compose --env-file .env.local up -d postgres redis
 npx prisma generate
 npm run db:migrate
-npm run dev                       # http://localhost:5000 (the Compose app container is published on 5001)
+npm run dev                       # http://localhost:5000 (the full Compose stack, with its own app container, uses 5001)
 ```
 
 The development seed (`ALLOW_DEV_SEED=1 npm run db:seed`) wipes all tables and creates users that cannot log in; register through `POST /api/auth/register`.
